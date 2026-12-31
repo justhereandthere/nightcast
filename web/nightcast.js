@@ -99,7 +99,7 @@ const bright = ([r, g, b]) => (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
 
 const back = $('back').getContext('2d');
 const front = $('front').getContext('2d');
-const view = { wide: 0, high: 0, sea: 0, top: 0, dots: 1, most: 1, measure: 1, unit: 'MB' };
+const view = { wide: 0, high: 0, sea: 0, top: 0, goal: 0, dots: 1, most: 1, measure: 1, unit: 'MB' };
 
 const x = (after) => (cast.length ? after / cast.length : 0) * view.wide;
 const y = (left) => view.sea - clamp(left / view.most, 0, 1.15) * (view.sea - view.top);
@@ -114,11 +114,40 @@ function measured() {
   view.most = (most || cast.about?.memory || 512) * 1.06;
 }
 
+/** Looks at the page with the words on it that will be there once the night has been shown: nothing is to move when they come. */
+function foreseen(look) {
+  if (!sweep) return look();
+  const parts = [$('headline'), $('sure')];
+  const now = parts.map((part) => part.textContent);
+  [cast.words.headline, cast.words.sure].forEach((words, at) => (parts[at].textContent = tight(words)));
+  const seen = look();
+  parts.forEach((part, at) => (part.textContent = now[at]));
+  return seen;
+}
+
+/** How deep the water is, for a part of the sky's height: hours, ends and the legend are written in it. */
+const water = (part) => Math.max(clamp(part, 104, 150), $('key').offsetHeight + 90);
+
+/** How far down the chart has to begin to stay under what is said. A window too short for both gets a longer sky. */
+function under() {
+  const sky = $('sky');
+  const { right, down } = foreseen(worded);
+  // The amount that tells is written over the lines, if need be right under the words.
+  const above = cast.tipping && x(cast.tipping.at) < right ? 64 : 38;
+  const edge = down ? down + above : 0;
+  const sea = edge + 150;
+  const asked = $('ask').hidden ? 0 : $('ask').getBoundingClientRect().bottom - sky.getBoundingClientRect().top + 40;
+  sky.style.setProperty('--least', `${Math.ceil(Math.max(sea + water(sea * 0.19), asked))}px`);
+  return edge;
+}
+
 function measure() {
-  const box = $('sky').getBoundingClientRect();
-  Object.assign(view, { wide: box.width, high: box.height, dots: Math.min(2, devicePixelRatio || 1) });
-  view.sea = Math.round(box.height - clamp(box.height * 0.16, 104, 150));
-  view.top = Math.round(box.height * (box.width < 640 ? 0.56 : 0.5));
+  view.wide = $('sky').clientWidth;
+  const edge = under();
+  view.high = $('sky').clientHeight;
+  view.dots = Math.min(2, devicePixelRatio || 1);
+  view.sea = Math.round(view.high - water(view.high * 0.16));
+  view.top = view.goal = Math.round(Math.max(view.high * (view.wide < 640 ? 0.56 : 0.5), edge));
   for (const canvas of [$('back'), $('front')]) {
     canvas.width = Math.round(view.wide * view.dots);
     canvas.height = Math.round(view.high * view.dots);
@@ -126,6 +155,13 @@ function measure() {
   written.clear();
   paint();
   flush();
+}
+
+/** What is said has become longer or shorter: the chart makes room, and stays there. */
+function yields() {
+  view.goal = Math.max(view.goal, Math.round(under()));
+  paint();
+  redraw();
 }
 
 // ---------------------------------------------------------------- the sky and the sea
@@ -215,7 +251,7 @@ function grain(roll) {
 const written = new Map();
 let fresh = false;
 
-/** Where words stand in the sky, from left, top to right, bottom, and how far down what is said reaches. */
+/** Where words stand in the sky, from left, top to right, bottom, and how far right and down what is said reaches. */
 function worded() {
   const range = document.createRange();
   const { top: above } = $('sky').getBoundingClientRect();
@@ -227,7 +263,7 @@ function worded() {
   // Its lines grow and shrink as it goes on: each is taken to be as long as the longest.
   const right = Math.max(0, ...said.map((line) => line[2])) + 20;
   const places = [...said.map(([left, top, , bottom]) => [left, top, right, bottom]), ...lines(document.querySelector('header')), ...lines($('ask')), ...written.values()];
-  return { places, down: Math.max(0, ...said.map((line) => line[3])) };
+  return { places, right, down: Math.max(0, ...said.map((line) => line[3])) };
 }
 
 function stars() {
@@ -413,7 +449,7 @@ function scale() {
   for (let left = step; left < view.most; left += step) {
     front.fillStyle = 'rgb(200 212 255 / .085)';
     front.fillRect(0, Math.round(y(left)), view.wide, 1);
-    if (begin === undefined || Math.abs(y(left) - y(begin)) > 22) label(`${count.format(left)}${left + step >= view.most ? ` ${view.unit} left` : ''}`, side, y(left) - 6, { size: 11, alpha: 0.72 });
+    if (begin === undefined || Math.abs(y(left) - y(begin)) > 28) label(`${count.format(left)}${left + step >= view.most ? ` ${view.unit} left` : ''}`, side, y(left) - 6, { size: 11, alpha: 0.72 });
   }
   if (begin !== undefined) label(`${count.format(begin)} ${view.unit} left now`, side, y(begin) - 11, { size: 12, bold: true });
 
@@ -509,10 +545,11 @@ function tick(now) {
   requestAnimationFrame(tick);
   const passed = Math.min(100, now - last);
   // When nothing moves but the water, a few pictures a second are enough.
-  const moving = page.mode === 'live' || sweep || rings.length;
+  const moving = page.mode === 'live' || sweep || rings.length || view.top !== view.goal;
   if (asleep || (!moving && !stale && passed < (calm.matches ? 400 : 66))) return;
   last = now;
   stale = false;
+  if (view.top !== view.goal) view.top = calm.matches || view.goal - view.top < 0.5 ? view.goal : mix(view.top, view.goal, 1 - Math.exp(-passed / 160));
   if (sweep) sweeps(passed);
   else if (page.mode === 'live') {
     for (const one of cast.nights) {
@@ -528,8 +565,8 @@ function tick(now) {
     }
   }
   draw(now);
-  // Something new was written: the stars make room for it.
-  if (fresh) paint();
+  // Something new was written: the stars make room for it, once it stands still.
+  if (fresh && view.top === view.goal) paint();
 }
 
 let stale = true;
@@ -600,7 +637,7 @@ const row = (cells, kind = 'td') => {
 function whose() {
   const until = cast.length ? `, ${clock(0)} to ${clock(cast.length)}` : '';
   const date = cast.hour ? `, ${day(cast.hour + cast.zone, { weekday: 'long', day: 'numeric', month: 'long' })}` : '';
-  $('whose').textContent = cast.about ? `${cast.about.name}${date}${until}` : '';
+  $('whose').replaceChildren(...(cast.about ? [cast.about.name, element('span', date), until] : []));
   document.title = page.mode === 'done' && cast.full ? `${$('chance').textContent} ${cast.about.name} · Nightcast` : cast.about ? `${cast.about.name} · Nightcast` : 'Nightcast';
 }
 
@@ -945,17 +982,19 @@ async function open(id, how = 'sweep') {
     for (const one of cast.nights) Object.assign(one, { shown: one.end === 'down' ? one.at : cast.length, splashed: true });
     conclude();
   } else {
+    chance(0);
     $('headline').textContent = '';
     scrollTo({ top: 0, behavior: 'instant' });
   }
   show('done');
-  star();
+  // One that was just made has its chart on the page already, which makes room gently.
+  star(how === 'stay' ? yields : measure);
   if (chosen !== null) pick(chosen);
   return null;
 }
 
-function star() {
-  paint();
+function star(draws = paint) {
+  draws();
   $('key-star').hidden = !cast.expected.length;
   $('key-star').lastElementChild.textContent = perStar === 1 ? 'a visitor, at the hour they are expected' : `${count.format(perStar)} visitors, at the hour they are expected`;
 }
@@ -1219,9 +1258,10 @@ async function start() {
   if (!page.forecasts.length || (await open(page.forecasts[0].id))) choose();
 }
 
-new ResizeObserver(() => { measure(); redraw(); }).observe($('sky'));
-// The stars make room for what is said and asked, as it grows.
-const room = new ResizeObserver(() => paint());
+const size = new ResizeObserver(() => { measure(); redraw(); });
+for (const part of ['sky', 'key']) size.observe($(part));
+// The chart and the stars make room for what is said and asked, as it grows.
+const room = new ResizeObserver(yields);
 for (const part of ['says', 'ask']) room.observe($(part));
 new IntersectionObserver(([seen]) => { asleep = !seen.isIntersecting; }).observe($('sky'));
 start();
