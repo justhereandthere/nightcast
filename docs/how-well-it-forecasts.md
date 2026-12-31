@@ -20,14 +20,14 @@ Eight of them, on 31 December 2026:
 
 | | Lived again | Visitors who got the same answer | Memory left: real, copy | Disk left: real, copy |
 | --- | ---: | ---: | ---: | ---: |
-| The shop, with 40,000 orders | 11 min 19 s | 77 of 77 | 239, 239 MB | 9,590, 9,590 MB |
-| The shop, with 41,000 | 6 min 59 s | 117 of 117 | 238, 238 MB | 9,588, 9,588 MB |
-| The same, later | 6 min 24 s | 71 of 71 | 235, 235 MB | 9,588, 9,588 MB |
-| The shop, with 42,500 | 6 min 21 s | 116 of 116 | 233, 233 MB | 9,585, 9,585 MB |
-| The same, later | 5 min 48 s | 69 of 69 | 231, 231 MB | 9,585, 9,585 MB |
-| The same, later still | 5 min 27 s | 70 of 70 | 228, 229 MB | 9,585, 9,585 MB |
-| The till | 3 min 40 s | 50 of 50 | 389, 389 MB | 9,731, 9,731 MB |
-| The same, later | 3 min 34 s | 82 of 82 | 389, 389 MB | 9,731, 9,731 MB |
+| The shop, with 40,000 orders | 11&nbsp;min&nbsp;19&nbsp;s | 77 of 77 | 239,&nbsp;239&nbsp;MB | 9,590,&nbsp;9,590&nbsp;MB |
+| The shop, with 41,000 | 6&nbsp;min&nbsp;59&nbsp;s | 117 of 117 | 238,&nbsp;238&nbsp;MB | 9,588,&nbsp;9,588&nbsp;MB |
+| The same, later | 6&nbsp;min&nbsp;24&nbsp;s | 71 of 71 | 235,&nbsp;235&nbsp;MB | 9,588,&nbsp;9,588&nbsp;MB |
+| The shop, with 42,500 | 6&nbsp;min&nbsp;21&nbsp;s | 116 of 116 | 233,&nbsp;233&nbsp;MB | 9,585,&nbsp;9,585&nbsp;MB |
+| The same, later | 5&nbsp;min&nbsp;48&nbsp;s | 69 of 69 | 231,&nbsp;231&nbsp;MB | 9,585,&nbsp;9,585&nbsp;MB |
+| The same, later still | 5&nbsp;min&nbsp;27&nbsp;s | 70 of 70 | 228,&nbsp;229&nbsp;MB | 9,585,&nbsp;9,585&nbsp;MB |
+| The till | 3&nbsp;min&nbsp;40&nbsp;s | 50 of 50 | 389,&nbsp;389&nbsp;MB | 9,731,&nbsp;9,731&nbsp;MB |
+| The same, later | 3&nbsp;min&nbsp;34&nbsp;s | 82 of 82 | 389,&nbsp;389&nbsp;MB | 9,731,&nbsp;9,731&nbsp;MB |
 
 A forecast whose copy did something else says so first of all: "Do not rely on
 this forecast."
