@@ -153,9 +153,11 @@ them again.
 
 ## Try it
 
-You need a server with virtax v0.1.29 on it, x86-64: [one
-server](https://docs.virtax.dev/setup/install/one-server) is enough. `version =
-"0.1.29"` under `[release]` in its `cluster.toml` gets that release.
+You need a server with virtax on it, x86-64: [one
+server](https://docs.virtax.dev/setup/install/one-server) is enough. All of this
+was made and measured with v0.1.29; `version = "0.1.29"` under `[release]` in its
+`cluster.toml` gets that release. On another one, the installer looks whether the
+time lapse fits it, and runs its tests.
 
 ```sh
 git clone https://github.com/justhereandthere/nightcast

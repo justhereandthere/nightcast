@@ -9,16 +9,13 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-readonly VIRTAX=v0.1.29
-# Every program of virtax carries the commit it was built from: this is that release's.
-readonly COMMIT=9b72aa87b587
+# The virtax that Nightcast was made and tried with: v0.1.29.
+readonly TRIED=9b72aa87b587c453deee2bed14985a1e7dbb6124
+readonly WORKER=/usr/local/bin/virtax-worker
 readonly MONITOR=/usr/local/bin/virtax-vmm
 readonly SOCKETS=/run/virtax/vmm
-readonly PATCH=$PWD/patch/virtax-$VIRTAX-time-lapse.patch
 readonly WORK=${NIGHTCAST_BUILD:-$HOME/.cache/nightcast}
-# The Zig that virtax's own setup takes for this release, and its checksum there.
-readonly ZIG=zig-x86_64-linux-0.17.1
-readonly ZIG_SUM=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+readonly SOURCE=$WORK/virtax
 
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 fail() { printf '\n%s\n' "$*" >&2; exit 1; }
@@ -36,13 +33,26 @@ renew() {
 # How many monitors that run can lapse time: one that was ended leaves its socket behind.
 knowing() { root sh -c 'for one in "$0"/*.lapse; do if [ -S "${one%.lapse}.sock" ]; then echo one; fi; done | wc -l' "$SOCKETS"; }
 
+# Whether this monitor can lapse time: its threads for that have a name.
+ours() { root grep -aq virtax-lapse "$1"; }
+
+# Has what follows be built with this Rust, which is fetched if need be.
+rust() {
+    command -v rustup >/dev/null || return 0
+    export RUSTUP_TOOLCHAIN=$1
+    rustup toolchain list | grep -q "^$1-" || rustup toolchain install --profile minimal "$1"
+}
+
 [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || fail "Nightcast runs on the servers that virtax runs machines on, and only knows the clocks of x86-64."
-root test -d "$SOCKETS" -a -x "$MONITOR" || fail "This is no virtax worker. How to make one: https://docs.virtax.dev/setup/install/one-server"
-root grep -aq "$COMMIT" /usr/local/bin/virtax-worker || fail "This worker runs another release of virtax than $VIRTAX, which the time lapse is made for.
-A new cluster gets that one with  version = \"${VIRTAX#v}\"  under [release] in its cluster.toml."
+root test -d "$SOCKETS" -a -x "$MONITOR" -a -x "$WORKER" || fail "This is no virtax worker. How to make one: https://docs.virtax.dev/setup/install/one-server"
+
+# Every worker carries the commit of virtax it was built from. Its monitor has to be of the same one.
+commit=$(root grep -aoE 'vcs\.revision=[0-9a-f]{40}' "$WORKER" | cut -d= -f2 | sort -u || true)
+[ "$(wc -w <<<"$commit")" -eq 1 ] || fail "This worker does not say which commit of virtax it was built from, and its monitor has to be built from the same one."
 
 if [ "${1:-}" = --undo ]; then
-    root test -e "$MONITOR.stock" || fail "There is no $MONITOR.stock to put back."
+    ours "$MONITOR" || fail "The monitor in place is virtax's own."
+    root grep -aqs "${commit:0:12}" "$MONITOR.stock" || fail "There is no $MONITOR.stock of the virtax that runs here. Its installer brings its monitor back."
     root cp -p "$MONITOR.stock" "$MONITOR.new"
     root mv "$MONITOR.new" "$MONITOR"
     renew
@@ -66,35 +76,53 @@ if ! command -v cargo >/dev/null && [ ! -e "$HOME/.cargo/env" ]; then
 fi
 # shellcheck disable=SC1091
 [ ! -e "$HOME/.cargo/env" ] || . "$HOME/.cargo/env"
-# virtax names the Rust it is built with; nightcast takes the same one.
-if command -v rustup >/dev/null; then
-    export RUSTUP_TOOLCHAIN=1.100
-    rustup toolchain list | grep -q "^$RUSTUP_TOOLCHAIN" || rustup toolchain install --profile minimal "$RUSTUP_TOOLCHAIN"
-fi
 mkdir -p "$WORK"
 
 if [ "${1:-}" != --nightcast ]; then
-    if [ ! -x "$WORK/$ZIG/zig" ]; then
-        say "Fetching Zig, which virtax is built with"
-        curl -fsSL --retry 3 -o "$WORK/zig.tar.xz" "https://ziglang.org/download/0.17.1/$ZIG.tar.xz"
-        echo "$ZIG_SUM  $WORK/zig.tar.xz" | sha256sum --check --quiet
+    if [ ! -d "$SOURCE/.git" ]; then
+        git init --quiet "$SOURCE"
+        git -C "$SOURCE" remote add origin https://github.com/boxd-sh/virtax
+    fi
+    if ! git -C "$SOURCE" cat-file -e "$commit" 2>/dev/null; then
+        say "Fetching virtax, as it was when this worker was built"
+        git -C "$SOURCE" fetch --quiet --depth 1 origin "$commit"
+    fi
+    # Whatever an earlier run made of it, it is virtax's own again before it is changed.
+    git -C "$SOURCE" checkout --quiet --force --detach "$commit"
+    git -C "$SOURCE" clean --quiet -fd -- worker/vmm
+    fits=
+    for patch in "$PWD"/patch/*.patch; do
+        if git -C "$SOURCE" apply --check "$patch" 2>/dev/null; then fits=$patch; break; fi
+    done
+    [ -n "$fits" ] || fail "The time lapse does not fit the virtax that runs here, ${commit:0:12}: the monitor has changed too much since v0.1.29.
+A new cluster gets that release with  version = \"0.1.29\"  under [release] in its cluster.toml."
+    git -C "$SOURCE" apply "$fits"
+
+    # virtax says itself which Zig and which Rust it is built with.
+    zig_version=$(sed -n 's/^zig_version=//p' "$SOURCE/setup")
+    zig_sum=$(sed -n '/^x86_64)/,/;;/s/^ *zig_sha256=//p' "$SOURCE/setup")
+    zig=zig-x86_64-linux-$zig_version
+    if [ ! -x "$WORK/$zig/zig" ]; then
+        say "Fetching Zig $zig_version, which virtax is built with"
+        curl -fsSL --retry 3 -o "$WORK/zig.tar.xz" "https://ziglang.org/download/$zig_version/$zig.tar.xz"
+        echo "$zig_sum  $WORK/zig.tar.xz" | sha256sum --check --quiet
         tar -xJf "$WORK/zig.tar.xz" -C "$WORK"
         rm "$WORK/zig.tar.xz"
     fi
-    if [ ! -d "$WORK/virtax/.git" ]; then
-        say "Fetching virtax $VIRTAX"
-        git clone --quiet --depth 1 --branch "$VIRTAX" https://github.com/boxd-sh/virtax "$WORK/virtax"
-    fi
-    # Whatever an earlier run made of it, it is virtax's own again before it is changed.
-    git -C "$WORK/virtax" reset --quiet --hard
-    git -C "$WORK/virtax" clean --quiet -fd -- worker/vmm
-    git -C "$WORK/virtax" apply "$PATCH"
-    say "Building the monitor that can lapse time: about two minutes on 8 processors"
-    (cd "$WORK/virtax" && PATH="$WORK/$ZIG:$PATH" VIRTAX_KERNEL_HEADERS="/lib/modules/$(uname -r)/build" cargo build --release --package virtax-vmm)
+    rust "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SOURCE/rust-toolchain.toml")"
+    monitor() { (cd "$SOURCE" && PATH="$WORK/$zig:$PATH" VIRTAX_KERNEL_HEADERS="/lib/modules/$(uname -r)/build" cargo "$1" --package virtax-vmm "${@:2}"); }
 
-    say "Putting it in place, the one that was there beside it as $MONITOR.stock"
-    root test -e "$MONITOR.stock" || root cp -p "$MONITOR" "$MONITOR.stock"
-    root install -m 755 "$WORK/virtax/target/release/virtax-vmm" "$MONITOR.new"
+    if [ "$commit" != "$TRIED" ]; then
+        say "This is another virtax than v0.1.29, which Nightcast was made with. The time lapse fits it, and now its tests are run"
+        monitor test --lib -- lapse
+    fi
+    say "Building the monitor that can lapse time: about two minutes on 8 processors"
+    monitor build --release
+
+    say "Putting it in place, virtax's own beside it as $MONITOR.stock"
+    # After an upgrade virtax's own is there again, and the one that was kept is of the release before.
+    ours "$MONITOR" || root cp -p "$MONITOR" "$MONITOR.stock"
+    root install -m 755 "$SOURCE/target/release/virtax-vmm" "$MONITOR.new"
     root mv "$MONITOR.new" "$MONITOR"
     renew
     for _ in $(seq 60); do
@@ -105,6 +133,7 @@ if [ "${1:-}" != --nightcast ]; then
 fi
 
 say "Building nightcast"
+rust 1.100
 (cd engine && CARGO_TARGET_DIR="$WORK/engine" cargo build --release --locked)
 root install -m 755 "$WORK/engine/release/nightcast" /usr/local/bin/nightcast
 

@@ -1,9 +1,13 @@
 # The time lapse in virtax's machine monitor
 
-`virtax-v0.1.29-time-lapse.patch` changes one part of virtax: the program that
-runs a single machine, `worker/vmm`. With it, a machine that is held paused can
-live on for whoever asks, and the time in which nothing of it runs is leapt
-over. Twelve quiet hours pass in about a minute.
+The patch changes one part of virtax: the program that runs a single machine,
+`worker/vmm`. With it, a machine that is held paused can live on for whoever asks,
+and the time in which nothing of it runs is leapt over. Twelve quiet hours pass in
+about a minute.
+
+`virtax-v0.1.29-time-lapse.patch` is for that release, and fits the two before it.
+`virtax-after-v0.1.29-time-lapse.patch` is the same change for virtax's main branch
+of 31 December 2026, where all of these tests pass too.
 
 Nothing else in virtax changes. The worker, the API and `vx` are the stock
 ones, and to them the machine is paused from beginning to end.
@@ -59,8 +63,11 @@ git apply path/to/virtax-v0.1.29-time-lapse.patch
 cargo build --release -p virtax-vmm
 ```
 
-[`install.sh`](../install.sh) does this and what follows. It needs Zig 0.17.1 on
-the path and the kernel's headers, which the script fetches too.
+It needs Zig 0.17.1 on the path and the kernel's headers.
+
+[`install.sh`](../install.sh) does all of this and what follows. It reads in the
+worker which commit of virtax it was built from, takes the patch that fits that
+one, and runs the tests of the time lapse if it is not v0.1.29.
 
 Then put `target/release/virtax-vmm` where the worker finds its monitor
 (`/usr/local/bin/virtax-vmm` in a standard installation) and keep the old one
