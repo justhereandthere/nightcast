@@ -1,0 +1,3038 @@
+diff --git a/worker/vmm/src/main.rs b/worker/vmm/src/main.rs
+index 02d5178..25b9812 100644
+--- a/worker/vmm/src/main.rs
++++ b/worker/vmm/src/main.rs
+@@ -83,6 +83,11 @@ async fn run(
+     let storage = Storage::new(&flags.storage, tokio::runtime::Handle::current());
+     let orders =
+         Orders::with_telemetry(storage, flags.assets, stop.clone(), Some(telemetry.sink()));
++    let lapses = flags.orders.with_extension("lapse");
++    #[cfg(target_arch = "x86_64")]
++    if let Err(error) = orders.lapses(&lapses) {
++        tracing::warn!(%error, "no time lapse can be asked of this vmm");
++    }
+     let layer = GrpcServerLayer::new(
+         GrpcTrust::Internal,
+         virtax_vmm::proto::METHODS,
+@@ -124,5 +129,6 @@ async fn run(
+         }
+     };
+     orders.finish().await;
++    let _ = std::fs::remove_file(&lapses);
+     (served.map_err(Into::into), closed)
+ }
+diff --git a/worker/vmm/src/orders.rs b/worker/vmm/src/orders.rs
+index 66298de..ec85418 100644
+--- a/worker/vmm/src/orders.rs
++++ b/worker/vmm/src/orders.rs
+@@ -2145,6 +2145,9 @@ mod tests;
+ #[cfg(test)]
+ mod lost;
+ 
++#[cfg(target_arch = "x86_64")]
++pub mod lapses;
++
+ /// A spare vmm, saying every interrupt controller its host's KVM gives a
+ /// machine (none on x86-64).
+ fn spare() -> proto::Spare {
+diff --git a/worker/vmm/src/orders/lapses.rs b/worker/vmm/src/orders/lapses.rs
+new file mode 100644
+index 0000000..8b4cd13
+--- /dev/null
++++ b/worker/vmm/src/orders/lapses.rs
+@@ -0,0 +1,358 @@
++//! The socket on which a time lapse of this vmm's machine is asked for
++//! (`vm::lapse`), beside the one its orders come on. It is no order of the
++//! cluster's: to the cluster the machine is paused and stays so, and whoever
++//! asks here is root on this host.
++//!
++//! An asker connects and is told which machine the vmm holds ([`Hello`]).
++//! Each [`Order`] it then sends is answered by one [`Answer`]: `JOIN` with
++//! the page and the bell the two share, `RUN` once the machine is held again.
++//! Anything sent while it runs, and an asker that hangs up, cut the run
++//! short; a `CUT` is for that alone, and has no answer of its own.
++
++use std::io::{ErrorKind, Read, Write};
++use std::os::fd::AsFd;
++use std::os::unix::net::{UnixListener, UnixStream};
++use std::path::Path;
++use std::sync::Arc;
++use std::time::Duration;
++
++use virtax_machine::Phase;
++use vmm_sys_util::sock_ctrl_msg::ScmSocket;
++use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
++
++use super::{Holding, Orders, Shared};
++use crate::vm::bus::lock;
++use crate::vm::lapse::{self, Asked, Outcome};
++
++/// What a vmm says first: that it speaks this, and which version of it.
++pub const SPEAKS: [u8; 8] = *b"lapse\0\0\x01";
++
++/// What the vmm says as an asker connects.
++#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
++#[repr(C)]
++pub struct Hello {
++    pub speaks: [u8; 8],
++    /// The machine's id, ended by zeros: all zeros when the vmm holds none.
++    pub machine: [u8; 56],
++}
++
++pub const JOIN: u64 = 1;
++pub const RUN: u64 = 2;
++pub const CUT: u64 = 3;
++
++#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
++#[repr(C)]
++pub struct Order {
++    pub order: u64,
++    /// For `RUN`: the machine's TSC it is to come to.
++    pub until: u64,
++    /// For `RUN`: the longest it may take, in nanoseconds of the host's time.
++    pub budget: u64,
++    pub unused: u64,
++}
++
++pub const REACHED: u64 = 0;
++pub const SPENT: u64 = 1;
++pub const WAS_CUT: u64 = 2;
++pub const ENDED: u64 = 3;
++pub const TAKEN: u64 = 4;
++pub const FAILED: u64 = 5;
++/// `JOIN` was done: the page's file and the bell come with this answer.
++pub const JOINED: u64 = 6;
++/// Nothing was done, and the machine is as it was: `why` says why not.
++pub const REFUSED: u64 = 7;
++
++#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
++#[repr(C)]
++pub struct Answer {
++    pub came: u64,
++    /// The machine's TSC where it is held now, or about where it ended, and its
++    /// ticks in a millisecond.
++    pub now: u64,
++    pub khz: u64,
++    pub processors: u64,
++    /// What the run leapt over: how often, and how many ticks in all; and
++    /// how long it took, in nanoseconds of the host's time.
++    pub leaps: u64,
++    pub leapt: u64,
++    pub took: u64,
++    /// How much of that its clocks went on with the host's though nothing of
++    /// it ran: a disk, or the asker, had yet to answer.
++    pub waited: u64,
++    /// In words, ended by zeros, for what is refused.
++    pub why: [u8; 192],
++}
++
++impl Answer {
++    fn of(came: u64) -> Self {
++        Self {
++            came,
++            now: 0,
++            khz: 0,
++            processors: 0,
++            leaps: 0,
++            leapt: 0,
++            took: 0,
++            waited: 0,
++            why: [0; 192],
++        }
++    }
++
++    fn refused(why: &str) -> Self {
++        let mut answer = Self::of(REFUSED);
++        filled(&mut answer.why, why);
++        answer
++    }
++}
++
++/// `words` in `field`, cut to leave the zero that ends them.
++fn filled(field: &mut [u8], words: &str) {
++    let room = field.len().saturating_sub(1);
++    let end = (0..=words.len().min(room))
++        .rev()
++        .find(|at| words.is_char_boundary(*at))
++        .unwrap_or(0);
++    field[..end].copy_from_slice(&words.as_bytes()[..end]);
++}
++
++fn hello(shared: &Shared) -> Hello {
++    let mut hello = Hello {
++        speaks: SPEAKS,
++        machine: [0; 56],
++    };
++    if let Holding::Busy(held) = &*lock(&shared.holding) {
++        filled(&mut hello.machine, &held.machine.id.to_string());
++    }
++    hello
++}
++
++impl Orders {
++    /// Answers those who ask for a time lapse on `socket`, each on a thread
++    /// of its own, for as long as the vmm lives.
++    pub fn lapses(&self, socket: &Path) -> std::io::Result<()> {
++        match std::fs::remove_file(socket) {
++            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
++            _ => {}
++        }
++        let listener = UnixListener::bind(socket)?;
++        let shared = self.shared.clone();
++        std::thread::Builder::new()
++            .name("virtax-lapses".into())
++            .spawn(move || {
++                for asker in listener.incoming() {
++                    let asker = match asker {
++                        Ok(asker) => asker,
++                        Err(error) => {
++                            tracing::warn!(%error, "one who asks for a time lapse is not heard");
++                            std::thread::sleep(Duration::from_millis(100));
++                            continue;
++                        }
++                    };
++                    let shared = shared.clone();
++                    let heard = std::thread::Builder::new()
++                        .name("virtax-lapse".into())
++                        .spawn(move || {
++                            if let Err(error) = heard(&shared, &asker) {
++                                tracing::debug!(%error, "one who asked for a time lapse is gone");
++                            }
++                        });
++                    if let Err(error) = heard {
++                        tracing::warn!(%error, "one who asks for a time lapse is not heard");
++                    }
++                }
++            })?;
++        Ok(())
++    }
++}
++
++/// Hears one asker out.
++fn heard(shared: &Arc<Shared>, mut asker: &UnixStream) -> std::io::Result<()> {
++    asker.write_all(hello(shared).as_bytes())?;
++    let mut page: Option<Arc<lapse::Shared>> = None;
++    loop {
++        let mut order = Order {
++            order: 0,
++            until: 0,
++            budget: 0,
++            unused: 0,
++        };
++        match asker.read_exact(order.as_mut_bytes()) {
++            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(()),
++            done => done?,
++        }
++        match order.order {
++            JOIN => match joined(shared) {
++                Ok((answer, made)) => {
++                    let sent = asker
++                        .send_with_fds(&[answer.as_bytes()], &made.handed())
++                        .map_err(std::io::Error::from)?;
++                    page = Some(made);
++                    if sent != size_of::<Answer>() {
++                        return Err(ErrorKind::WriteZero.into());
++                    }
++                }
++                Err(why) => asker.write_all(Answer::refused(&why).as_bytes())?,
++            },
++            RUN => {
++                let asked = Asked {
++                    until: order.until,
++                    budget: Duration::from_nanos(order.budget),
++                };
++                let answer = match &page {
++                    Some(page) => ran(shared, page, asker, asked),
++                    None => Err("a time lapse is joined before it is run".into()),
++                };
++                let answer = answer.unwrap_or_else(|why| Answer::refused(&why));
++                asker.write_all(answer.as_bytes())?;
++            }
++            CUT => {}
++            other => asker.write_all(
++                Answer::refused(&format!("{other} is no order of a lapse")).as_bytes(),
++            )?,
++        }
++    }
++}
++
++/// Runs `with` on the machine this vmm holds, if it is held paused.
++fn paused<T>(
++    shared: &Shared,
++    with: impl FnOnce(&super::Held, &crate::vm::Vm) -> Result<T, String>,
++) -> Result<T, String> {
++    let holding = lock(&shared.holding);
++    let Holding::Busy(held) = &*holding else {
++        return Err("this vmm holds no machine".into());
++    };
++    match (held.phase, &held.vm) {
++        _ if held.ending => Err("the machine is ending".into()),
++        (Phase::Paused, Some(vm)) if vm.lapses() => {
++            Err("a time lapse of the machine is under way".into())
++        }
++        (Phase::Paused, Some(vm)) => with(held, vm),
++        (phase, _) => Err(format!(
++            "a time lapse is of a machine that is paused, and this one is {phase:?}"
++        )),
++    }
++}
++
++fn joined(shared: &Shared) -> Result<(Answer, Arc<lapse::Shared>), String> {
++    paused(shared, |_, vm| {
++        let page = vm.lapse_shared().map_err(|error| format!("{error:#}"))?;
++        let mut answer = Answer::of(JOINED);
++        answer.now = vm
++            .lapse_end()
++            .ok_or("the machine's clocks were not kept when it was held")?;
++        answer.khz = vm.khz().map_err(|error| format!("{error:#}"))?;
++        answer.processors = vm.processors() as u64;
++        Ok((answer, page))
++    })
++}
++
++/// Has the machine live on as `asked`, and holds it again where it came to.
++fn ran(
++    shared: &Shared,
++    page: &Arc<lapse::Shared>,
++    asker: &UnixStream,
++    asked: Asked,
++) -> Result<Answer, String> {
++    let (of, run) = paused(shared, |held, vm| {
++        let run = vm
++            .lapse(page.clone(), asked)
++            .map_err(|error| format!("{error:#}"))?;
++        Ok((held.run, run))
++    })?;
++    let outcome = run.wait(asker.as_fd());
++    let came = run.came();
++    run.over(outcome);
++    run.log(outcome);
++    let khz = run.khz();
++    // The machine's parts are let go of before it is held, or gone.
++    drop(run);
++    let mut answer = Answer::of(match outcome {
++        Outcome::Reached => REACHED,
++        Outcome::Spent => SPENT,
++        Outcome::Cut => WAS_CUT,
++        Outcome::Ended => ENDED,
++        Outcome::Taken => TAKEN,
++        Outcome::Failed => FAILED,
++    });
++    answer.now = came.now;
++    answer.khz = khz;
++    answer.leaps = came.leaps;
++    answer.leapt = came.leapt;
++    answer.took = u64::try_from(came.took.as_nanos()).unwrap_or(u64::MAX);
++    answer.waited = u64::try_from(came.waited.as_nanos()).unwrap_or(u64::MAX);
++    let holding = lock(&shared.holding);
++    if let Holding::Busy(held) = &*holding
++        && held.run == of
++        && let Some(vm) = &held.vm
++    {
++        // Held, it says to the tick where it stands.
++        answer.now = vm.lapse_end().unwrap_or(came.now);
++        answer.processors = vm.processors() as u64;
++    }
++    Ok(answer)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn words_are_cut_whole_to_the_room_they_have() {
++        let mut field = [0; 6];
++        filled(&mut field, "paused");
++        assert_eq!(&field, b"pause\0");
++        let mut field = [0; 4];
++        filled(&mut field, "né€");
++        assert_eq!(&field, "né\0".as_bytes(), "a sign is never cut in two");
++        let mut field = [7; 0];
++        filled(&mut field, "nothing fits");
++    }
++
++    #[test]
++    fn what_is_said_keeps_its_size() {
++        assert_eq!(size_of::<Hello>(), 64);
++        assert_eq!(size_of::<Order>(), 32);
++        assert_eq!(size_of::<Answer>(), 256);
++    }
++
++    #[tokio::test]
++    async fn an_asker_of_a_vmm_that_holds_nothing_is_told_so() {
++        let place = tempfile::tempdir().expect("a directory");
++        let storage = crate::storage::Storage::new(
++            &place.path().join("no-storage.sock"),
++            tokio::runtime::Handle::current(),
++        );
++        let orders = Orders::new(
++            storage,
++            place.path().to_path_buf(),
++            tokio_util::sync::CancellationToken::new(),
++        );
++        let (mut here, there) = UnixStream::pair().expect("a pair of sockets");
++        let shared = orders.shared.clone();
++        let hearing = std::thread::spawn(move || heard(&shared, &there));
++        let mut hello = [0; size_of::<Hello>()];
++        here.read_exact(&mut hello).expect("it says who it is");
++        let hello = Hello::read_from_bytes(&hello).expect("a Hello");
++        assert_eq!((hello.speaks, hello.machine), (SPEAKS, [0; 56]));
++        for order in [JOIN, RUN, 9] {
++            let asked = Order {
++                order,
++                until: 1,
++                budget: 1,
++                unused: 0,
++            };
++            here.write_all(asked.as_bytes()).expect("asked");
++            let mut answer = [0; size_of::<Answer>()];
++            here.read_exact(&mut answer).expect("answered");
++            let answer = Answer::read_from_bytes(&answer).expect("an Answer");
++            assert_eq!(answer.came, REFUSED, "order {order}");
++            assert_ne!(answer.why[0], 0, "and says why not");
++        }
++        drop(here);
++        hearing
++            .join()
++            .expect("it ends")
++            .expect("as the asker hangs up");
++    }
++}
+diff --git a/worker/vmm/src/vm/arch/x86_64/mod.rs b/worker/vmm/src/vm/arch/x86_64/mod.rs
+index 0f6b941..4990981 100644
+--- a/worker/vmm/src/vm/arch/x86_64/mod.rs
++++ b/worker/vmm/src/vm/arch/x86_64/mod.rs
+@@ -4,6 +4,7 @@ mod cpu;
+ mod firmware;
+ mod layout;
+ mod legacy;
++pub mod pace;
+ mod shown;
+ mod smbios;
+ mod state;
+diff --git a/worker/vmm/src/vm/arch/x86_64/pace.rs b/worker/vmm/src/vm/arch/x86_64/pace.rs
+new file mode 100644
+index 0000000..252654a
+--- /dev/null
++++ b/worker/vmm/src/vm/arch/x86_64/pace.rs
+@@ -0,0 +1,338 @@
++//! A machine's clocks, moved on together for a time lapse (`vm::lapse`): the
++//! TSC of each processor, the clock KVM gives the machine (kvm-clock), and
++//! the TSC deadlines the processors wait for.
++
++use anyhow::Context;
++use kvm_bindings::{
++    KVM_CLOCK_REALTIME, KVM_MP_STATE_RUNNABLE, Msrs, kvm_clock_data, kvm_msr_entry,
++};
++use kvm_ioctls::{VcpuFd, VmFd};
++
++use super::state::{GET_DEVICE_ATTR, SET_DEVICE_ATTR, TSC_DEADLINE, tsc_and_deadline, tsc_offset};
++
++/// KVM_GET_TSC_KHZ, _IO(KVMIO, 0xa3): asked of a VM it is the rate of the
++/// host's TSC as KVM counts it, which kvm-ioctls asks of a vcpu only.
++const GET_TSC_KHZ: libc::c_ulong = 0xaea3;
++
++/// Where the local APIC's registers lie in what KVM_GET_LAPIC answers.
++const REQUESTED: usize = 0x200;
++const TIMER: usize = 0x320;
++const COUNT: usize = 0x380;
++
++/// The timer entry's mask bit, its mode bits, and the mode that counts by a
++/// TSC deadline.
++const MASKED: u32 = 1 << 16;
++const MODE: u32 = 3 << 17;
++const DEADLINE: u32 = 2 << 17;
++
++/// This host's TSC, now.
++pub fn host_tsc() -> u64 {
++    // SAFETY: every x86-64 processor has RDTSC, and it touches no memory.
++    unsafe { core::arch::x86_64::_rdtsc() }
++}
++
++/// How a processor out of the machine stands.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Stands {
++    /// It has something to run, or an interrupt to take.
++    Runs,
++    /// It is halted, or was never started, and nothing is there for it.
++    Waits,
++    /// It waits on a timer that counts the host's time and not its TSC (the
++    /// local APIC's one-shot and periodic modes), which cannot be moved on.
++    Counts,
++}
++
++fn register(lapic: &kvm_bindings::kvm_lapic_state, at: usize) -> u32 {
++    let mut bytes = [0; 4];
++    for (byte, held) in bytes.iter_mut().zip(&lapic.regs[at..at + 4]) {
++        *byte = held.cast_unsigned();
++    }
++    u32::from_le_bytes(bytes)
++}
++
++fn stands_with(state: u32, lapic: &kvm_bindings::kvm_lapic_state) -> Stands {
++    let requested = (0..8).any(|word| register(lapic, REQUESTED + word * 16) != 0);
++    if state == KVM_MP_STATE_RUNNABLE || requested {
++        return Stands::Runs;
++    }
++    let timer = register(lapic, TIMER);
++    match timer & MASKED == 0 && timer & MODE != DEADLINE && register(lapic, COUNT) != 0 {
++        true => Stands::Counts,
++        false => Stands::Waits,
++    }
++}
++
++/// How `vcpu` stands, asked while no KVM_RUN of it is under way.
++pub fn stands(vcpu: &VcpuFd) -> anyhow::Result<Stands> {
++    let state = vcpu
++        .get_mp_state()
++        .context("cannot read whether a processor is halted")?
++        .mp_state;
++    if state == KVM_MP_STATE_RUNNABLE {
++        return Ok(Stands::Runs);
++    }
++    let lapic = vcpu
++        .get_lapic()
++        .context("cannot read a processor's interrupts")?;
++    Ok(stands_with(state, &lapic))
++}
++
++/// The machine's time at one moment.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Moment {
++    /// Processor 0's TSC.
++    pub now: u64,
++    /// How many ticks from then the first deadline of any processor is: 0
++    /// for one that has passed, none when no processor waits for one.
++    pub due_in: Option<u64>,
++}
++
++/// A held machine's clocks as they are moved on: each processor's TSC offset
++/// as last set, and one moment at which the clock KVM gives the machine and
++/// processor 0's TSC were read together. Both are kept to that one line, so
++/// that what each leap rounds never adds up.
++pub struct Pace {
++    offsets: Vec<u64>,
++    deadlines: Vec<u64>,
++    clock: u64,
++    tsc: u64,
++    khz: u64,
++    host_khz: u64,
++}
++
++impl Pace {
++    /// Reads the clocks of a machine none of whose processors runs.
++    pub fn of(vm: &VmFd, vcpus: &[&VcpuFd]) -> anyhow::Result<Self> {
++        let first = vcpus.first().context("the machine has no processor")?;
++        let offsets = vcpus
++            .iter()
++            .map(|vcpu| {
++                let mut offset = 0;
++                tsc_offset(vcpu, GET_DEVICE_ATTR, &mut offset)
++                    .context("cannot read a processor's TSC offset")?;
++                Ok(offset)
++            })
++            .collect::<anyhow::Result<Vec<u64>>>()?;
++        let khz = first
++            .get_tsc_khz()
++            .context("cannot read the rate of processor 0's TSC")?;
++        // SAFETY: KVM_GET_TSC_KHZ takes no argument.
++        let host_khz = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(vm), GET_TSC_KHZ, 0) };
++        let host_khz = u64::try_from(host_khz)
++            .ok()
++            .filter(|khz| *khz != 0)
++            .context("KVM does not say the rate of the host's TSC")?;
++        let (before, _) = tsc_and_deadline(first)?;
++        let clock = vm.get_clock().context("cannot read the machine's clock")?;
++        let (after, _) = tsc_and_deadline(first)?;
++        Ok(Self {
++            deadlines: vec![0; offsets.len()],
++            offsets,
++            clock: clock.clock,
++            tsc: before.midpoint(after),
++            khz: u64::from(khz).max(1),
++            host_khz,
++        })
++    }
++
++    /// Ticks of the machine's TSC in a millisecond.
++    pub fn khz(&self) -> u64 {
++        self.khz
++    }
++
++    /// Ticks of the machine's TSC for each of the host's, in 2^32ths: 2^32
++    /// unless the machine came from a host whose TSC has another rate.
++    pub fn ratio(&self) -> u64 {
++        u64::try_from((u128::from(self.khz) << 32) / u128::from(self.host_khz)).unwrap_or(1 << 32)
++    }
++
++    /// The clock KVM gives the machine when processor 0's TSC reads `tsc`.
++    fn clock_at(&self, tsc: u64) -> u64 {
++        let ticks = i128::from(tsc) - i128::from(self.tsc);
++        let clock = i128::from(self.clock) + ticks * 1_000_000 / i128::from(self.khz);
++        u64::try_from(clock).unwrap_or(0)
++    }
++
++    /// Reads the time, and the deadlines the processors wait for: they are
++    /// kept, for [`Pace::leap`] to arm them again.
++    pub fn read(&mut self, vcpus: &[&VcpuFd]) -> anyhow::Result<Moment> {
++        let mut moment = Moment {
++            now: 0,
++            due_in: None,
++        };
++        for (at, (vcpu, kept)) in vcpus.iter().zip(&mut self.deadlines).enumerate() {
++            let (tsc, deadline) = tsc_and_deadline(vcpu)?;
++            *kept = deadline;
++            if at == 0 {
++                moment.now = tsc;
++            }
++            if deadline != 0 {
++                let left = deadline.saturating_sub(tsc);
++                moment.due_in = Some(moment.due_in.map_or(left, |due| due.min(left)));
++            }
++        }
++        Ok(moment)
++    }
++
++    /// Whether the deadline each processor was last read to wait for has come.
++    pub fn come(&self, vcpus: &[&VcpuFd]) -> Vec<bool> {
++        vcpus
++            .iter()
++            .zip(&self.deadlines)
++            .map(|(vcpu, deadline)| {
++                *deadline != 0 && tsc_and_deadline(vcpu).is_ok_and(|(tsc, _)| tsc >= *deadline)
++            })
++            .collect()
++    }
++
++    /// Moves every clock of the machine `ticks` on: the processors' TSCs,
++    /// each by the same, the refill's `helper` with them (KVM keeps the
++    /// machine's clock only while all its processors count alike), then the
++    /// clock KVM gives it, then the deadlines as last read, which KVM arms
++    /// again from the TSC as it is now: one that came due fires at once, and
++    /// once. Answers processor 0's TSC after the move, and the host's then.
++    pub fn leap(
++        &mut self,
++        vm: &VmFd,
++        vcpus: &[&VcpuFd],
++        helper: Option<&VcpuFd>,
++        ticks: u64,
++    ) -> anyhow::Result<(u64, u64)> {
++        for (vcpu, offset) in vcpus.iter().zip(&mut self.offsets) {
++            *offset = offset.wrapping_add(ticks);
++            tsc_offset(vcpu, SET_DEVICE_ATTR, offset)
++                .context("cannot move a processor's TSC on")?;
++        }
++        if let (Some(helper), Some(offset)) = (helper, self.offsets.first_mut()) {
++            tsc_offset(helper, SET_DEVICE_ATTR, offset)
++                .context("cannot move the refill's TSC on")?;
++        }
++        let first = vcpus.first().context("the machine has no processor")?;
++        let (now, host, hour) = together(first)?;
++        // The hour read with the TSC has KVM add to the clock what passes
++        // until it takes it.
++        let clock = kvm_clock_data {
++            clock: self.clock_at(now),
++            flags: KVM_CLOCK_REALTIME,
++            realtime: hour,
++            ..Default::default()
++        };
++        vm.set_clock(&clock)
++            .context("cannot move the machine's clock on")?;
++        for (vcpu, deadline) in vcpus.iter().zip(&self.deadlines) {
++            if *deadline == 0 {
++                continue;
++            }
++            let msrs = Msrs::from_entries(&[kvm_msr_entry {
++                index: TSC_DEADLINE,
++                data: *deadline,
++                ..Default::default()
++            }])
++            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
++            let written = vcpu
++                .set_msrs(&msrs)
++                .context("cannot arm a processor's deadline again")?;
++            anyhow::ensure!(written == 1, "a processor does not take its deadline again");
++        }
++        Ok((now, host))
++    }
++}
++
++/// The TSC of `first`, the host's, and the host's hour, read as one: again,
++/// up to a few times, when this thread lost its processor in between.
++fn together(first: &VcpuFd) -> anyhow::Result<(u64, u64, u64)> {
++    const TOGETHER: u64 = 50_000;
++    let mut tries = 0;
++    loop {
++        let before = host_tsc();
++        let (now, _) = tsc_and_deadline(first)?;
++        let hour = realtime();
++        let host = host_tsc();
++        tries += 1;
++        if host.wrapping_sub(before) < TOGETHER || tries == 4 {
++            return Ok((now, host, hour));
++        }
++    }
++}
++
++/// The host's hour, in nanoseconds since 1970.
++fn realtime() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .ok()
++        .and_then(|since| u64::try_from(since.as_nanos()).ok())
++        .unwrap_or(0)
++}
++
++#[cfg(test)]
++mod tests {
++    use kvm_bindings::{KVM_MP_STATE_HALTED, KVM_MP_STATE_UNINITIALIZED};
++
++    use super::*;
++
++    fn lapic(registers: &[(usize, u32)]) -> kvm_bindings::kvm_lapic_state {
++        let mut lapic = kvm_bindings::kvm_lapic_state::default();
++        for (at, value) in registers {
++            for (held, byte) in lapic.regs[*at..].iter_mut().zip(value.to_le_bytes()) {
++                *held = byte.cast_signed();
++            }
++        }
++        lapic
++    }
++
++    #[test]
++    fn a_processor_waits_only_when_halted_with_no_interrupt_for_it() {
++        let quiet = lapic(&[(TIMER, DEADLINE | 0xec)]);
++        assert_eq!(stands_with(KVM_MP_STATE_HALTED, &quiet), Stands::Waits);
++        assert_eq!(
++            stands_with(KVM_MP_STATE_UNINITIALIZED, &quiet),
++            Stands::Waits,
++            "one never started waits for nothing"
++        );
++        assert_eq!(stands_with(KVM_MP_STATE_RUNNABLE, &quiet), Stands::Runs);
++        for word in 0..8 {
++            let asked = lapic(&[(TIMER, DEADLINE), (REQUESTED + word * 16, 1 << 31)]);
++            assert_eq!(
++                stands_with(KVM_MP_STATE_HALTED, &asked),
++                Stands::Runs,
++                "an interrupt of word {word} is there for it"
++            );
++        }
++    }
++
++    #[test]
++    fn a_timer_that_counts_the_host_s_time_is_told_from_a_deadline() {
++        let periodic = lapic(&[(TIMER, 1 << 17), (COUNT, 1000)]);
++        assert_eq!(stands_with(KVM_MP_STATE_HALTED, &periodic), Stands::Counts);
++        let masked = lapic(&[(TIMER, 1 << 17 | MASKED), (COUNT, 1000)]);
++        assert_eq!(stands_with(KVM_MP_STATE_HALTED, &masked), Stands::Waits);
++        let stopped = lapic(&[(TIMER, 0), (COUNT, 0)]);
++        assert_eq!(stands_with(KVM_MP_STATE_HALTED, &stopped), Stands::Waits);
++    }
++
++    #[test]
++    fn the_clock_keeps_to_one_line_whatever_is_leapt_over() {
++        let pace = Pace {
++            offsets: vec![0],
++            deadlines: vec![0],
++            clock: 5_000,
++            tsc: 1_000_000,
++            khz: 3_095_342,
++            host_khz: 3_095_342,
++        };
++        assert_eq!(pace.clock_at(1_000_000), 5_000);
++        let night = 12 * 3_600_000 * 3_095_342;
++        assert_eq!(
++            pace.clock_at(1_000_000 + night),
++            5_000 + 12 * 3_600 * 1_000_000_000,
++            "12 hours of ticks are 12 hours of the clock, to the nanosecond"
++        );
++        assert_eq!(
++            pace.clock_at(1_000_000 - 3_096),
++            4_000,
++            "and back as much, a moment before it was read"
++        );
++        assert_eq!(pace.ratio(), 1 << 32);
++    }
++}
+diff --git a/worker/vmm/src/vm/arch/x86_64/state.rs b/worker/vmm/src/vm/arch/x86_64/state.rs
+index 7b5d163..06610bd 100644
+--- a/worker/vmm/src/vm/arch/x86_64/state.rs
++++ b/worker/vmm/src/vm/arch/x86_64/state.rs
+@@ -13,7 +13,7 @@ use crate::proto::saved;
+ 
+ const CHUNK: usize = 128;
+ const TSC: u32 = 0x10;
+-const TSC_DEADLINE: u32 = 0x6e0;
++pub(super) const TSC_DEADLINE: u32 = 0x6e0;
+ /// AMD's TSC ratio, whose reset value is 1.0 in its fixed point.
+ const TSC_RATIO: u32 = 0xc000_0104;
+ const PAT: u32 = 0x277;
+@@ -394,6 +394,13 @@ pub struct Still {
+     processors: Vec<Held>,
+ }
+ 
++impl Still {
++    /// What processor 0's TSC read as it was held.
++    pub fn tsc(&self) -> Option<u64> {
++        self.processors.first().map(|held| held.tsc)
++    }
++}
++
+ /// KVM_VCPU_TSC_OFFSET is in every KVM since Linux 5.16, and the host
+ /// module takes no kernel before 6.17, so a host virtax runs on has it: a
+ /// processor without it is an error, and the machine counts the pause.
+@@ -409,10 +416,14 @@ struct Held {
+ /// only. A write of the TSC itself, as a restore does, is no use on a
+ /// machine that ran on: KVM takes a value within a second of the TSC it
+ /// expects for the processors' own and keeps their offset.
+-const SET_DEVICE_ATTR: libc::c_ulong = 0x4018_aee1;
+-const GET_DEVICE_ATTR: libc::c_ulong = 0x4018_aee2;
++pub(super) const SET_DEVICE_ATTR: libc::c_ulong = 0x4018_aee1;
++pub(super) const GET_DEVICE_ATTR: libc::c_ulong = 0x4018_aee2;
+ 
+-fn tsc_offset(vcpu: &VcpuFd, request: libc::c_ulong, offset: &mut u64) -> std::io::Result<()> {
++pub(super) fn tsc_offset(
++    vcpu: &VcpuFd,
++    request: libc::c_ulong,
++    offset: &mut u64,
++) -> std::io::Result<()> {
+     let attr = kvm_bindings::kvm_device_attr {
+         flags: 0,
+         group: kvm_bindings::KVM_VCPU_TSC_CTRL,
+@@ -434,7 +445,7 @@ fn tsc_offset(vcpu: &VcpuFd, request: libc::c_ulong, offset: &mut u64) -> std::i
+     Ok(())
+ }
+ 
+-fn tsc_and_deadline(vcpu: &VcpuFd) -> anyhow::Result<(u64, u64)> {
++pub(super) fn tsc_and_deadline(vcpu: &VcpuFd) -> anyhow::Result<(u64, u64)> {
+     let mut msrs = Msrs::from_entries(&[
+         kvm_msr_entry {
+             index: TSC,
+diff --git a/worker/vmm/src/vm/lapse.rs b/worker/vmm/src/vm/lapse.rs
+new file mode 100644
+index 0000000..103c48c
+--- /dev/null
++++ b/worker/vmm/src/vm/lapse.rs
+@@ -0,0 +1,1200 @@
++//! A time lapse: a machine that is held paused lives on for whoever asks,
++//! and the time in which nothing of it runs is leapt over.
++//!
++//! The processors run as they always do, at their own speed. Once all of
++//! them have halted with nothing there for them, the machine's clocks (each
++//! processor's TSC and the clock KVM gives it) are moved on to the first
++//! thing due: the earliest deadline a processor set itself, or the next
++//! thing the asker has for it from outside. Each of its timers fires, in its
++//! order and at its hour; only the waiting between them is gone, and the
++//! machine has no way to tell.
++//!
++//! How a halt is seen. KVM keeps a halted processor asleep in the kernel and
++//! says nothing of it to the vmm. So each processor's thread has the kernel
++//! signal it, with the signal a kick uses, whenever it gives up its host
++//! processor ([`Switches`]): the sleep a halt begins ends as it begins, and
++//! KVM_RUN comes back with the processor halted.
++//!
++//! What holds a leap up. A request a device has yet to answer, an answer the
++//! driver has yet to see, and a packet on its way between the machine and
++//! the asker are the machine's own work going on elsewhere: until they are
++//! done its clocks run with the host's ([`Ring`], [`Page`]). A disk is then
++//! as slow as it is, never slower for the time leapt over around it.
++//!
++//! The cluster is told nothing: to it the machine is paused from beginning
++//! to end. A lapse is asked for on a socket of its own (`orders::lapses`),
++//! and an order that needs the machine held still ends it first.
++
++use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
++use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering, fence};
++use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
++use std::time::{Duration, Instant};
++
++use anyhow::Context;
++use kvm_ioctls::{VcpuFd, VmFd};
++use vm_memory::GuestMemoryMmap;
++use vmm_sys_util::eventfd::{EFD_CLOEXEC, EFD_NONBLOCK, EventFd};
++
++use super::arch::pace::{Pace, Stands, host_tsc, stands};
++use super::bus::lock;
++use super::refill::Helper;
++use super::vcpu::{Vcpu, kick_signal, kick_thread};
++
++/// How long the packets counted on both sides may take to meet before what
++/// is counted is taken as it stands: one was lost, or was never the asker's.
++const MEET: Duration = Duration::from_millis(20);
++/// How long a leader waits for the other processors to say how they stand
++/// before it kicks them again.
++const SAY: Duration = Duration::from_millis(5);
++/// How near the end of a run its waiter is told of each leap, to end it on
++/// time: it looks this often on its own.
++const NEAR: Duration = Duration::from_millis(100);
++/// How many looks in a row may find an answer its driver does not take up
++/// before that queue is no longer asked whether it did.
++const UNSEEN: u32 = 200;
++
++/// The page the vmm and an asker share: the machine's time, for the asker to
++/// know it without asking, and what the asker has for the machine. Each word
++/// is written by one side alone.
++#[repr(C)]
++#[derive(Default)]
++pub struct Page {
++    /// Odd while the three words after it are being written.
++    pub turn: AtomicU64,
++    /// The host's TSC when the machine's clocks were last set, and the
++    /// machine's then: from there on it counts `ratio` / 2^32 for each tick
++    /// of the host's.
++    pub host: AtomicU64,
++    pub machine: AtomicU64,
++    pub ratio: AtomicU64,
++    /// How many leaps were made, and the ticks they leapt over.
++    pub leaps: AtomicU64,
++    pub leapt: AtomicU64,
++    /// The last `next` the machine came to with nothing else to do.
++    pub came: AtomicU64,
++    /// How often the packets counted on both sides did not meet in time.
++    pub missed: AtomicU64,
++
++    /// The machine's TSC at which the asker next has something for it: it is
++    /// not leapt over. All ones for nothing.
++    pub next: AtomicU64,
++    /// The packets the asker put on the machine's cards.
++    pub sent: AtomicU64,
++    /// The packets of the machine the asker is done with: what they called
++    /// for is sent and counted, and stands in `next`.
++    pub handled: AtomicU64,
++}
++
++const PAGE: usize = 4096;
++const _: () = assert!(size_of::<Page>() <= PAGE);
++
++/// The page and the bell of one asker, both made here and handed to it.
++pub struct Shared {
++    at: std::ptr::NonNull<Page>,
++    file: OwnedFd,
++    /// Rung once for each `next` the machine comes to.
++    bell: EventFd,
++    /// What the queues of the machine's cards had counted when the page was
++    /// made, from which `sent` and `handled` count.
++    taken: AtomicU16,
++    given: AtomicU16,
++}
++
++// SAFETY: the mapping lives as long as Shared does, and every word of it is an atomic.
++unsafe impl Send for Shared {}
++// SAFETY: as above.
++unsafe impl Sync for Shared {}
++
++impl Shared {
++    pub fn new() -> std::io::Result<Self> {
++        // SAFETY: the name is a C string; a descriptor that is not negative is ours alone.
++        let file = unsafe {
++            let fd = libc::memfd_create(
++                c"virtax-lapse".as_ptr(),
++                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
++            );
++            if fd < 0 {
++                return Err(std::io::Error::last_os_error());
++            }
++            OwnedFd::from_raw_fd(fd)
++        };
++        // Its size is sealed: an asker that cut it short would end this vmm
++        // with a fault at the next leap.
++        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
++        // SAFETY: both calls name a descriptor held here and no memory.
++        let failed = unsafe {
++            libc::ftruncate(file.as_raw_fd(), PAGE as libc::off_t) != 0
++                || libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) != 0
++        };
++        if failed {
++            return Err(std::io::Error::last_os_error());
++        }
++        // SAFETY: a new shared mapping of a file held here, at an address the kernel picks.
++        let at = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                PAGE,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_SHARED,
++                file.as_raw_fd(),
++                0,
++            )
++        };
++        if at == libc::MAP_FAILED {
++            return Err(std::io::Error::last_os_error());
++        }
++        let shared = Self {
++            at: std::ptr::NonNull::new(at.cast())
++                .ok_or_else(|| std::io::Error::other("a page mapped at no address"))?,
++            file,
++            bell: EventFd::new(EFD_NONBLOCK | EFD_CLOEXEC)?,
++            taken: AtomicU16::new(0),
++            given: AtomicU16::new(0),
++        };
++        shared.page().next.store(u64::MAX, Ordering::Release);
++        Ok(shared)
++    }
++
++    pub fn page(&self) -> &Page {
++        // SAFETY: a mapping of PAGE zeroed bytes, page aligned, that lives as long as self; every bit pattern is a Page.
++        unsafe { self.at.as_ref() }
++    }
++
++    /// The page's file and the bell, for the asker.
++    pub fn handed(&self) -> [std::os::fd::RawFd; 2] {
++        [self.file.as_raw_fd(), self.bell.as_raw_fd()]
++    }
++
++    /// Says the machine's time: its TSC as the host's read `host`.
++    fn tell(&self, machine: u64, host: u64, ratio: u64) {
++        let page = self.page();
++        let turn = page.turn.load(Ordering::Relaxed);
++        page.turn.store(turn.wrapping_add(1), Ordering::Relaxed);
++        fence(Ordering::Release);
++        page.host.store(host, Ordering::Relaxed);
++        page.machine.store(machine, Ordering::Relaxed);
++        page.ratio.store(ratio, Ordering::Relaxed);
++        page.turn.store(turn.wrapping_add(2), Ordering::Release);
++    }
++}
++
++impl Drop for Shared {
++    fn drop(&mut self) {
++        // SAFETY: the mapping was made in `new` with this length, and nothing borrows it past self.
++        unsafe { libc::munmap(self.at.as_ptr().cast(), PAGE) };
++    }
++}
++
++/// What a queue is for, which says when nothing of it is under way.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Role {
++    /// The driver asks and waits for its answer: a disk's.
++    Asks,
++    /// The driver gives and waits for nothing: packets, or bytes, out.
++    Gives,
++    /// The device gives when it has something: packets, or bytes, in.
++    Gets,
++}
++
++/// One queue of a device, by the counts its two sides keep in the machine's
++/// memory: how many buffers the driver has offered, how many the device has
++/// given back, and which of those the driver last asked to be told of.
++pub struct Ring {
++    role: Role,
++    /// One of a card's: its packets are counted against the asker's.
++    card: bool,
++    offered: *const AtomicU16,
++    back: *const AtomicU16,
++    /// Where the driver says up to where it has seen what came back, when
++    /// both sides count so (RING_EVENT_IDX).
++    seen: Option<*const AtomicU16>,
++    /// What came back when the driver was last found not to have seen it,
++    /// and how many looks in a row found so.
++    unseen: (u16, u32),
++}
++
++// SAFETY: the pointers are into the machine's memory, which whoever holds a Ring maps for as long (`Run::_memory`).
++unsafe impl Send for Ring {}
++
++/// What a look at a queue found.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Found {
++    Nothing,
++    /// The device has yet to take or to answer something.
++    Owed,
++    /// Something came back that the driver has yet to see: it is about to.
++    Stirs,
++}
++
++impl Ring {
++    /// A queue of `size` entries whose available and used rings are mapped
++    /// at `available` and `used`, wholly inside the machine's memory; none
++    /// when either lies where a 16-bit count cannot be read whole.
++    pub fn new(
++        role: Role,
++        card: bool,
++        size: u16,
++        counts_seen: bool,
++        available: *const u8,
++        used: *const u8,
++    ) -> Option<Self> {
++        let count = |ring: *const u8, at: usize| {
++            let count = ring.wrapping_add(at).cast::<AtomicU16>();
++            count.is_aligned().then_some(count)
++        };
++        let seen = count(available, 4 + 2 * usize::from(size))?;
++        Some(Self {
++            role,
++            card,
++            offered: count(available, 2)?,
++            back: count(used, 2)?,
++            seen: counts_seen.then_some(seen),
++            unseen: (0, 0),
++        })
++    }
++
++    fn read(at: *const AtomicU16) -> u16 {
++        // SAFETY: made by `new` from a ring wholly inside the machine's memory, which outlives the ring (`Run::_memory`), aligned for its two bytes; the machine and its devices write it as a whole.
++        u16::from_le(unsafe { (*at).load(Ordering::Acquire) })
++    }
++
++    fn back(&self) -> u16 {
++        Self::read(self.back)
++    }
++
++    /// Looks at the queue while no processor of the machine runs, so that
++    /// only what serves it moves.
++    fn look(&mut self) -> Found {
++        let back = self.back();
++        if self.role != Role::Gets && Self::read(self.offered) != back {
++            return Found::Owed;
++        }
++        let (Some(seen), Role::Asks | Role::Gets) = (self.seen, self.role) else {
++            return Found::Nothing;
++        };
++        if Self::read(seen) == back {
++            self.unseen = (back, 0);
++            return Found::Nothing;
++        }
++        self.unseen = match self.unseen {
++            (last, looks) if last == back => (back, looks + 1),
++            _ => (back, 1),
++        };
++        if self.unseen.1 < UNSEEN {
++            return Found::Stirs;
++        }
++        self.seen = None;
++        Found::Nothing
++    }
++}
++
++/// How a run came to its end.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Outcome {
++    /// The machine's clock came to where it was asked to.
++    Reached,
++    /// The time it was given ran out first.
++    Spent,
++    /// The asker cut it short, or went.
++    Cut,
++    /// The machine ended: it turned itself off, reset itself, or failed.
++    Ended,
++    /// An order took the machine back.
++    Taken,
++    /// Its clocks could not be moved on.
++    Failed,
++}
++
++/// What a run is asked: the machine's TSC to come to, and the longest it may
++/// take of the host's time.
++#[derive(Debug, Clone, Copy)]
++pub struct Asked {
++    pub until: u64,
++    pub budget: Duration,
++}
++
++/// The processors as they look at each other.
++#[derive(Default)]
++struct Table {
++    /// Each one's thread, while it lives.
++    threads: Vec<Option<libc::pthread_t>>,
++    /// Which are held out of the machine by the gate: they run nothing.
++    out: Vec<bool>,
++    /// Which were found waiting when they last looked.
++    waits: Vec<bool>,
++    /// A round of looks: what each answered so far. While there is one, no
++    /// processor goes into the machine.
++    round: Option<Vec<Option<bool>>>,
++    rounds: u64,
++}
++
++impl Table {
++    /// Whether every processor in the machine waits.
++    fn all_wait(&self) -> bool {
++        self.waits
++            .iter()
++            .zip(&self.out)
++            .all(|(waits, out)| *waits || *out)
++    }
++
++    /// Whether some processor in the machine is signalled of its next halt.
++    fn watched(&self) -> bool {
++        !self.all_wait()
++    }
++}
++
++/// A machine's lapse: kept with its processors, for their threads to look at
++/// each time they are interrupted.
++#[derive(Default)]
++pub struct Lapse {
++    on: AtomicBool,
++    run: Mutex<Option<Arc<Run>>>,
++    table: Mutex<Table>,
++    changed: Condvar,
++}
++
++impl Lapse {
++    pub fn new(processors: usize) -> Self {
++        Self {
++            table: Mutex::new(Table {
++                threads: vec![None; processors],
++                out: vec![false; processors],
++                waits: vec![false; processors],
++                round: None,
++                rounds: 0,
++            }),
++            ..Self::default()
++        }
++    }
++
++    /// Whether the machine's processors run for a lapse now.
++    pub fn on(&self) -> bool {
++        self.on.load(Ordering::Acquire)
++    }
++
++    /// The run under way, if one is.
++    pub fn run(&self) -> Option<Arc<Run>> {
++        lock(&self.run).clone()
++    }
++
++    /// Begins a run, before the processors are let go.
++    pub fn begin(&self, run: Run) -> Arc<Run> {
++        let run = Arc::new(run);
++        let mut table = lock(&self.table);
++        table.waits.fill(false);
++        drop(table);
++        *lock(&self.run) = Some(run.clone());
++        self.on.store(true, Ordering::Release);
++        run
++    }
++
++    /// Has the run under way end as soon as each processor looks: none of
++    /// them moves the clocks on any more.
++    pub fn stop(&self) -> Option<Arc<Run>> {
++        let run = self.run()?;
++        run.stop.store(true, Ordering::Release);
++        self.changed.notify_all();
++        Some(run)
++    }
++
++    /// Lets go of the run once the processors are held again, or are gone.
++    pub fn end(&self) {
++        self.on.store(false, Ordering::Release);
++        *lock(&self.run) = None;
++    }
++
++    /// Has this processor's thread told of its halts, unless it rests. A
++    /// host that does not let it be ends the run: nothing would be leapt.
++    pub fn watched_by(&self, switches: &mut Switches) {
++        if let Err(error) = switches.on()
++            && let Some(run) = self.run()
++        {
++            run.fail(&anyhow::Error::from(error).context("a processor's halts cannot be seen"));
++        }
++    }
++
++    /// Processor `id` runs on this thread from here on.
++    pub fn here(&self, id: usize) {
++        if let Some(thread) = lock(&self.table).threads.get_mut(id) {
++            // SAFETY: pthread_self has no preconditions.
++            *thread = Some(unsafe { libc::pthread_self() });
++        }
++    }
++
++    /// Processor `id`'s thread ends: it is kicked no more, and a machine one
++    /// of whose processors ended has ended.
++    pub fn gone(&self, id: usize) {
++        if let Some(thread) = lock(&self.table).threads.get_mut(id) {
++            *thread = None;
++        }
++        self.out(id);
++        if let Some(run) = self.run() {
++            run.over(Outcome::Ended);
++        }
++    }
++
++    /// Processor `id` is held out of the machine by the gate.
++    pub fn out(&self, id: usize) {
++        let mut table = lock(&self.table);
++        table.out[id] = true;
++        if let Some(round) = &mut table.round {
++            round[id].get_or_insert(false);
++            self.changed.notify_all();
++        } else if self.on() && !table.watched() {
++            // The last one watched is held out: the others look again.
++            for thread in table.threads.iter().flatten() {
++                kick_thread(*thread);
++            }
++        }
++    }
++
++    /// Processor `id` goes back into the machine, once no round is under way.
++    pub fn back(&self, id: usize) {
++        let mut table = self.after_round(lock(&self.table));
++        table.out[id] = false;
++        table.waits[id] = false;
++    }
++
++    fn after_round<'a>(&'a self, mut table: MutexGuard<'a, Table>) -> MutexGuard<'a, Table> {
++        let round = table.rounds;
++        while table.round.is_some() && table.rounds == round {
++            table = self
++                .changed
++                .wait(table)
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++        }
++        table
++    }
++
++    /// What processor `id` does once a run of it was interrupted, its own
++    /// cell let go of: it says whether it waits, and the last to wait moves
++    /// the machine's clocks on, the others held out of the machine meanwhile.
++    pub fn look(&self, id: usize, switches: &mut Switches) {
++        let Some(run) = self.run() else {
++            return;
++        };
++        let waits = run.waits(id);
++        if run.cells.len() == 1 {
++            if waits {
++                run.pass(switches);
++            }
++            return;
++        }
++        let mut table = lock(&self.table);
++        table.waits[id] = waits;
++        if let Some(round) = &mut table.round {
++            round[id] = Some(waits);
++            self.changed.notify_all();
++            // Asleep for the round, not halted: nothing to be signalled of.
++            switches.off();
++            table = self.after_round(table);
++            switches.rest(table.waits[id]);
++            return;
++        }
++        if !waits {
++            switches.rest(false);
++            return;
++        }
++        if !table.all_wait() {
++            // The others run on: this one sleeps in the machine as any halted
++            // processor does, and is seen again when the last of them waits.
++            switches.rest(true);
++            return;
++        }
++        let answers = table
++            .out
++            .iter()
++            .enumerate()
++            .map(|(other, out)| (*out || other == id).then_some(true))
++            .collect();
++        table.round = Some(answers);
++        table.rounds += 1;
++        switches.off();
++        let mut table = self.asked_all(table, &run);
++        let wait = table
++            .round
++            .as_ref()
++            .is_some_and(|round| round.iter().all(|answer| *answer == Some(true)));
++        if wait {
++            drop(table);
++            let woken = run.pass(switches);
++            table = lock(&self.table);
++            for (waits, woken) in table.waits.iter_mut().zip(woken) {
++                *waits = !woken;
++            }
++        }
++        table.round = None;
++        // One processor at least is signalled of its next halt, or none would
++        // lead again: this one, when nothing is there for any of them yet.
++        let watched = table.watched();
++        switches.rest(watched && table.waits[id]);
++        drop(table);
++        self.changed.notify_all();
++    }
++
++    /// Kicks the processors that have yet to say how they stand until each
++    /// has, or the run is to end.
++    fn asked_all<'a>(
++        &'a self,
++        mut table: MutexGuard<'a, Table>,
++        run: &Run,
++    ) -> MutexGuard<'a, Table> {
++        loop {
++            let Some(round) = &table.round else {
++                return table;
++            };
++            let silent: Vec<usize> = (0..round.len()).filter(|id| round[*id].is_none()).collect();
++            if silent.is_empty() || run.stop.load(Ordering::Acquire) {
++                return table;
++            }
++            for id in silent {
++                if let Some(thread) = table.threads[id] {
++                    kick_thread(thread);
++                }
++            }
++            table = self
++                .changed
++                .wait_timeout_while(table, SAY, |table| {
++                    !run.stop.load(Ordering::Acquire)
++                        && table
++                            .round
++                            .as_ref()
++                            .is_some_and(|round| round.iter().any(Option::is_none))
++                })
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .0;
++        }
++    }
++}
++
++/// One run of a machine's lapse: what it takes to move its clocks on.
++pub struct Run {
++    pub vm: Arc<VmFd>,
++    pub cells: Vec<Vcpu>,
++    pub helper: Option<Helper>,
++    pub pace: Mutex<Pace>,
++    pub rings: Mutex<Vec<Ring>>,
++    /// The machine's memory, for the rings to be read in.
++    pub _memory: GuestMemoryMmap,
++    pub shared: Arc<Shared>,
++    pub asked: Asked,
++    /// Ticks of the machine's TSC in a millisecond, beside `pace`: whoever
++    /// waits for the run never waits for what moves the clocks on.
++    khz: u64,
++    began: Instant,
++    stop: AtomicBool,
++    outcome: Mutex<Option<Outcome>>,
++    /// Told when the run is over, or nears its end.
++    told: EventFd,
++    rung: AtomicU64,
++    leaps: AtomicU64,
++    leapt: AtomicU64,
++    /// Nanoseconds in which nothing of the machine ran and its clocks went on
++    /// with the host's: something of it was under way elsewhere.
++    waited: AtomicU64,
++    /// Nanoseconds this vmm spent on moving the clocks, the waits left out.
++    moving: AtomicU64,
++    /// How many leaps were of each length: under 2^n microseconds, n from 0.
++    lengths: [AtomicU64; 32],
++}
++
++/// What is under way between the machine and all that serves it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Way {
++    Clear,
++    /// The machine is about to run.
++    Stirs,
++    /// A device has yet to answer.
++    Owed,
++    /// Packets are between the machine and the asker: what each side had
++    /// counted, for a lost one to be told from a slow one.
++    Wire {
++        taken: u16,
++        given: u16,
++    },
++}
++
++/// What the run came to.
++#[derive(Debug, Clone, Copy)]
++pub struct Came {
++    /// The machine's TSC: of one that ended, about when it did.
++    pub now: u64,
++    pub leaps: u64,
++    pub leapt: u64,
++    pub took: Duration,
++    pub waited: Duration,
++}
++
++impl Run {
++    #[expect(
++        clippy::too_many_arguments,
++        reason = "the parts of one machine, each its own"
++    )]
++    pub fn new(
++        vm: Arc<VmFd>,
++        cells: Vec<Vcpu>,
++        helper: Option<Helper>,
++        pace: Pace,
++        rings: Vec<Ring>,
++        memory: GuestMemoryMmap,
++        shared: Arc<Shared>,
++        asked: Asked,
++    ) -> anyhow::Result<Self> {
++        Ok(Self {
++            vm,
++            cells,
++            helper,
++            khz: pace.khz(),
++            pace: Mutex::new(pace),
++            rings: Mutex::new(rings),
++            _memory: memory,
++            shared,
++            asked,
++            began: Instant::now(),
++            stop: AtomicBool::new(false),
++            outcome: Mutex::new(None),
++            told: EventFd::new(EFD_NONBLOCK | EFD_CLOEXEC)?,
++            rung: AtomicU64::new(u64::MAX),
++            leaps: AtomicU64::new(0),
++            leapt: AtomicU64::new(0),
++            waited: AtomicU64::new(0),
++            moving: AtomicU64::new(0),
++            lengths: std::array::from_fn(|_| AtomicU64::new(0)),
++        })
++    }
++
++    /// Says the machine's time to the asker, its clocks just set.
++    pub fn tell(&self) -> anyhow::Result<()> {
++        let first = lock(self.cells.first().context("the machine has no processor")?);
++        let mut pace = lock(&self.pace);
++        let moment = pace.read(&[&first])?;
++        self.shared.tell(moment.now, host_tsc(), pace.ratio());
++        Ok(())
++    }
++
++    /// The run is over as `outcome` says, unless it is already.
++    pub fn over(&self, outcome: Outcome) {
++        lock(&self.outcome).get_or_insert(outcome);
++        let _ = self.told.write(1);
++    }
++
++    /// Ticks of the machine's TSC in a millisecond.
++    pub fn khz(&self) -> u64 {
++        self.khz
++    }
++
++    /// What the run was made of, for the vmm's own log.
++    pub fn log(&self, outcome: Outcome) {
++        let lengths: Vec<String> = self
++            .lengths
++            .iter()
++            .enumerate()
++            .map(|(length, leaps)| (length, leaps.load(Ordering::Relaxed)))
++            .filter(|(_, leaps)| *leaps > 0)
++            .map(|(length, leaps)| format!("{}us={leaps}", 1u64 << length))
++            .collect();
++        tracing::info!(
++            ?outcome,
++            leaps = self.leaps.load(Ordering::Relaxed),
++            leapt_ms = self.time_of(self.leapt.load(Ordering::Relaxed)).as_millis(),
++            took_us = self.began.elapsed().as_micros(),
++            waited_us = self.waited.load(Ordering::Relaxed) / 1000,
++            moving_us = self.moving.load(Ordering::Relaxed) / 1000,
++            under = lengths.join(" "),
++            "a time lapse ran"
++        );
++    }
++
++    pub fn came(&self) -> Came {
++        Came {
++            now: self.now(),
++            leaps: self.leaps.load(Ordering::Relaxed),
++            leapt: self.leapt.load(Ordering::Relaxed),
++            took: self.began.elapsed(),
++            waited: Duration::from_nanos(self.waited.load(Ordering::Relaxed)),
++        }
++    }
++
++    /// The machine's TSC now, as the page has the asker work it out.
++    fn now(&self) -> u64 {
++        let page = self.shared.page();
++        loop {
++            let turn = page.turn.load(Ordering::Acquire);
++            let host = page.host.load(Ordering::Relaxed);
++            let machine = page.machine.load(Ordering::Relaxed);
++            let ratio = page.ratio.load(Ordering::Relaxed);
++            fence(Ordering::Acquire);
++            if turn.is_multiple_of(2) && page.turn.load(Ordering::Relaxed) == turn {
++                let ticks = u128::from(host_tsc().saturating_sub(host));
++                let ran = (ticks * u128::from(ratio)) >> 32;
++                return machine.saturating_add(u64::try_from(ran).unwrap_or(u64::MAX));
++            }
++            std::hint::spin_loop();
++        }
++    }
++
++    fn time_of(&self, ticks: u64) -> Duration {
++        let nanoseconds = u128::from(ticks) * 1_000_000 / u128::from(self.khz);
++        Duration::from_nanos(u64::try_from(nanoseconds).unwrap_or(u64::MAX))
++    }
++
++    /// Waits for the run to be over, and says how: at the hour it was asked
++    /// to come to when the machine is busy then, once its time is spent, or
++    /// when `asker` has something to read or hangs up.
++    pub fn wait(&self, asker: BorrowedFd<'_>) -> Outcome {
++        loop {
++            let outcome = *lock(&self.outcome);
++            if let Some(outcome) = outcome {
++                return outcome;
++            }
++            let left = self.asked.budget.saturating_sub(self.began.elapsed());
++            if left.is_zero() {
++                return Outcome::Spent;
++            }
++            let ahead = self.asked.until.saturating_sub(self.now());
++            if ahead == 0 {
++                return Outcome::Reached;
++            }
++            let wait = self.time_of(ahead).min(left).min(NEAR);
++            let mut watched = [self.told.as_raw_fd(), asker.as_raw_fd()].map(|fd| libc::pollfd {
++                fd,
++                events: libc::POLLIN,
++                revents: 0,
++            });
++            let timeout = libc::timespec {
++                tv_sec: 0,
++                tv_nsec: libc::c_long::from(wait.subsec_nanos()),
++            };
++            // SAFETY: the descriptors and the timeout are live for the call, and no signal mask is given.
++            unsafe {
++                libc::ppoll(
++                    watched.as_mut_ptr(),
++                    2,
++                    &raw const timeout,
++                    std::ptr::null(),
++                );
++            }
++            if watched[0].revents != 0 {
++                let _ = self.told.read();
++            }
++            if watched[1].revents != 0 {
++                return lock(&self.outcome).unwrap_or(Outcome::Cut);
++            }
++        }
++    }
++
++    /// Whether processor `id` waits, by itself. One whose timer cannot be
++    /// moved on fails the run: its hours would not be the machine's.
++    fn waits(&self, id: usize) -> bool {
++        let Some(cell) = self.cells.get(id) else {
++            return false;
++        };
++        let vcpu = lock(cell);
++        match stands(&vcpu) {
++            Ok(Stands::Runs) => false,
++            Ok(Stands::Waits) => true,
++            Ok(Stands::Counts) => {
++                tracing::error!(
++                    processor = id,
++                    "the machine's time is not leapt over: a processor's timer counts the host's time"
++                );
++                self.over(Outcome::Failed);
++                false
++            }
++            Err(error) => {
++                self.fail(&error);
++                false
++            }
++        }
++    }
++
++    fn fail(&self, error: &anyhow::Error) {
++        tracing::error!(
++            error = format!("{error:#}"),
++            "a machine's clocks are not moved on"
++        );
++        self.over(Outcome::Failed);
++    }
++
++    /// Looks at every queue, and at what the asker has counted: in this
++    /// order, so that what the asker sent for a packet it is done with is
++    /// never missed.
++    fn way(&self, rings: &mut [Ring]) -> (Way, u64) {
++        let page = self.shared.page();
++        let handled = page.handled.load(Ordering::Acquire);
++        let next = page.next.load(Ordering::Acquire);
++        let sent = page.sent.load(Ordering::Acquire);
++        let (mut taken, mut given) = (0u16, 0u16);
++        let mut found = Found::Nothing;
++        for ring in rings {
++            match ring.look() {
++                Found::Nothing => {}
++                Found::Stirs => return (Way::Stirs, next),
++                Found::Owed => found = Found::Owed,
++            }
++            match (ring.card, ring.role) {
++                (true, Role::Gives) => taken = taken.wrapping_add(ring.back()),
++                (true, Role::Gets) => given = given.wrapping_add(ring.back()),
++                _ => {}
++            }
++        }
++        if found == Found::Owed {
++            return (Way::Owed, next);
++        }
++        let ahead = |of: u16, by: u16| of.wrapping_sub(by).cast_signed() > 0;
++        let left = taken.wrapping_sub(self.shared.taken.load(Ordering::Relaxed));
++        let came = given.wrapping_sub(self.shared.given.load(Ordering::Relaxed));
++        // Counts go round at 2^16, as the queues' do.
++        let (handled, sent) = (handled as u16, sent as u16);
++        if ahead(left, handled) || ahead(sent, came) {
++            return (Way::Wire { taken, given }, next);
++        }
++        // More handled than the machine gave, or more come than was sent (a
++        // packet of someone else's): counted from here on as it stands.
++        if left != handled || came != sent {
++            self.meet(taken, given);
++        }
++        (Way::Clear, next)
++    }
++
++    /// Takes what both sides counted as it stands: from here on they meet.
++    fn meet(&self, taken: u16, given: u16) {
++        let page = self.shared.page();
++        let handled = page.handled.load(Ordering::Acquire) as u16;
++        let sent = page.sent.load(Ordering::Acquire) as u16;
++        self.shared
++            .taken
++            .store(taken.wrapping_sub(handled), Ordering::Relaxed);
++        self.shared
++            .given
++            .store(given.wrapping_sub(sent), Ordering::Relaxed);
++    }
++
++    /// Counts the packets of a machine that is held from here on.
++    pub fn meet_here(shared: &Shared, rings: &[Ring]) {
++        let count = |role: Role| {
++            rings
++                .iter()
++                .filter(|ring| ring.card && ring.role == role)
++                .fold(0u16, |sum, ring| sum.wrapping_add(ring.back()))
++        };
++        shared.taken.store(count(Role::Gives), Ordering::Relaxed);
++        shared.given.store(count(Role::Gets), Ordering::Relaxed);
++    }
++
++    /// All of the machine waits, and no processor of it goes on until this
++    /// returns: its clocks are moved on to the first thing due, once nothing
++    /// of it is under way elsewhere. Says of each processor whether something
++    /// is there for it now.
++    fn pass(&self, switches: &mut Switches) -> Vec<bool> {
++        let began = Instant::now();
++        let cells: Vec<_> = self.cells.iter().map(|cell| lock(cell)).collect();
++        let vcpus: Vec<&VcpuFd> = cells.iter().map(|vcpu| &**vcpu).collect();
++        let mut pace = lock(&self.pace);
++        let mut rings = lock(&self.rings);
++        let mut waited = Waited::default();
++        let moved = self.moved_on(&vcpus, &mut pace, &mut rings, &mut waited, switches);
++        if let Err(error) = moved {
++            self.fail(&error);
++        }
++        let waited = waited.so_far();
++        self.waited.fetch_add(waited, Ordering::Relaxed);
++        let moving = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
++        self.moving
++            .fetch_add(moving.saturating_sub(waited), Ordering::Relaxed);
++        if vcpus.len() == 1 {
++            return Vec::new();
++        }
++        vcpus
++            .iter()
++            .map(|vcpu| !matches!(stands(vcpu), Ok(Stands::Waits)))
++            .zip(pace.come(&vcpus))
++            .map(|(runs, due)| runs || due)
++            .collect()
++    }
++
++    fn moved_on(
++        &self,
++        vcpus: &[&VcpuFd],
++        pace: &mut Pace,
++        rings: &mut [Ring],
++        waited: &mut Waited,
++        switches: &mut Switches,
++    ) -> anyhow::Result<()> {
++        let mut wire: Option<(Instant, u16, u16)> = None;
++        loop {
++            if self.stop.load(Ordering::Acquire) {
++                return Ok(());
++            }
++            let moment = pace.read(vcpus)?;
++            if moment.now >= self.asked.until {
++                self.over(Outcome::Reached);
++                return Ok(());
++            }
++            // One that passed as it was looked at fires on its own.
++            if moment.due_in == Some(0) {
++                return Ok(());
++            }
++            let (way, next) = self.way(rings);
++            match way {
++                Way::Clear => {}
++                Way::Stirs => return Ok(()),
++                Way::Owed => {
++                    waited.a_little(switches);
++                    if waited.long() && stirs(vcpus) {
++                        return Ok(());
++                    }
++                    continue;
++                }
++                Way::Wire { taken, given } => {
++                    match wire {
++                        Some((since, t, g)) if (t, g) == (taken, given) => {
++                            if since.elapsed() > MEET {
++                                self.meet(taken, given);
++                                self.shared.page().missed.fetch_add(1, Ordering::Relaxed);
++                                wire = None;
++                            }
++                        }
++                        _ => wire = Some((Instant::now(), taken, given)),
++                    }
++                    waited.a_little(switches);
++                    continue;
++                }
++            }
++            if next <= moment.now {
++                if self.rung.swap(next, Ordering::Relaxed) != next {
++                    self.shared.page().came.store(next, Ordering::Release);
++                    let _ = self.shared.bell.write(1);
++                }
++                waited.a_little(switches);
++                if waited.long() && stirs(vcpus) {
++                    return Ok(());
++                }
++                continue;
++            }
++            let ticks = moment
++                .due_in
++                .unwrap_or(u64::MAX)
++                .min(next - moment.now)
++                .min(self.asked.until - moment.now);
++            let helper = self.helper.as_ref().map(Helper::hold);
++            let (now, host) = pace.leap(&self.vm, vcpus, helper.as_deref(), ticks)?;
++            self.shared.tell(now, host, pace.ratio());
++            self.leaps.fetch_add(1, Ordering::Relaxed);
++            self.leapt.fetch_add(ticks, Ordering::Relaxed);
++            let length = u64::try_from(self.time_of(ticks).as_micros()).unwrap_or(u64::MAX);
++            let length = (u64::BITS - length.leading_zeros()).min(31) as usize;
++            self.lengths[length].fetch_add(1, Ordering::Relaxed);
++            let page = self.shared.page();
++            page.leaps.fetch_add(1, Ordering::Relaxed);
++            page.leapt.fetch_add(ticks, Ordering::Relaxed);
++            // Its waiter works out for itself when the machine, busy, will
++            // come to the end: told once that is near.
++            if self.time_of(self.asked.until.saturating_sub(now)) < NEAR {
++                let _ = self.told.write(1);
++            }
++            if moment.due_in == Some(ticks) {
++                return Ok(());
++            }
++        }
++    }
++}
++
++/// Whether an interrupt came for any processor meanwhile.
++fn stirs(vcpus: &[&VcpuFd]) -> bool {
++    vcpus
++        .iter()
++        .any(|vcpu| !matches!(stands(vcpu), Ok(Stands::Waits)))
++}
++
++/// A wait for something short: a spin at first, then its processor offered
++/// to others, then short sleeps. Those are slept unsignalled: a sleep broken
++/// as it begins has the kernel's slack added to what is left of it each time,
++/// and would never end.
++#[derive(Default)]
++struct Waited {
++    since: Option<Instant>,
++}
++
++impl Waited {
++    fn a_little(&mut self, switches: &mut Switches) {
++        let waited = self.since.get_or_insert_with(Instant::now).elapsed();
++        if waited < Duration::from_micros(30) {
++            for _ in 0..32 {
++                std::hint::spin_loop();
++            }
++        } else if waited < Duration::from_micros(300) {
++            std::thread::yield_now();
++        } else {
++            switches.off();
++            std::thread::sleep(Duration::from_micros(20));
++        }
++    }
++
++    /// How long it has been, in nanoseconds.
++    fn so_far(&self) -> u64 {
++        let waited = self.since.map_or(Duration::ZERO, |since| since.elapsed());
++        u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX)
++    }
++
++    /// Whether it is long enough for what is not a queue's to be looked for.
++    fn long(&self) -> bool {
++        self.since
++            .is_some_and(|since| since.elapsed() > Duration::from_micros(30))
++    }
++}
++
++/// Has the kernel signal its own thread, as a kick does, each time the
++/// thread gives up its host processor: a perf event that counts the thread's
++/// context switches and overflows at each. A halt is one, and so its sleep
++/// ends at once. Off, and costing nothing, but in a lapse.
++#[derive(Default)]
++pub struct Switches {
++    event: Option<OwnedFd>,
++    on: bool,
++    /// The processor waits while others of its machine run: it is left
++    /// asleep in the machine.
++    rests: bool,
++}
++
++/// struct perf_event_attr as it was first (PERF_ATTR_SIZE_VER0), which every
++/// kernel since takes.
++#[repr(C)]
++#[derive(Default)]
++struct PerfEvent {
++    kind: u32,
++    size: u32,
++    config: u64,
++    period: u64,
++    sampled: u64,
++    read: u64,
++    flags: u64,
++    wakeup: u32,
++    breakpoint: u32,
++    more: u64,
++}
++
++const SOFTWARE: u32 = 1;
++const CONTEXT_SWITCHES: u64 = 3;
++const DISABLED: u64 = 1;
++const ENABLE: libc::c_ulong = 0x2400;
++const DISABLE: libc::c_ulong = 0x2401;
++const SET_OWNER: libc::c_int = 15;
++const SET_SIGNAL: libc::c_int = 10;
++
++#[repr(C)]
++struct Owner {
++    kind: libc::c_int,
++    thread: libc::pid_t,
++}
++
++impl Switches {
++    fn open() -> std::io::Result<OwnedFd> {
++        // A signal the kernel cannot queue is sent as SIGIO instead, which
++        // would end the vmm: it is left aside, as the next halt is seen too.
++        static ASIDE: Once = Once::new();
++        ASIDE.call_once(|| {
++            // SAFETY: SIG_IGN is a disposition every process may set.
++            unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
++        });
++        let event = PerfEvent {
++            kind: SOFTWARE,
++            size: size_of::<PerfEvent>() as u32,
++            config: CONTEXT_SWITCHES,
++            period: 1,
++            flags: DISABLED,
++            wakeup: 1,
++            ..Default::default()
++        };
++        // SAFETY: the event outlives the call, which reads its size; it counts this thread, on any processor. The descriptor is ours alone, and is set to signal this thread.
++        unsafe {
++            let fd = libc::syscall(libc::SYS_perf_event_open, &raw const event, 0, -1, -1, 8);
++            if fd < 0 {
++                return Err(std::io::Error::last_os_error());
++            }
++            let fd = OwnedFd::from_raw_fd(i32::try_from(fd).map_err(std::io::Error::other)?);
++            let owner = Owner {
++                kind: 0,
++                thread: libc::gettid(),
++            };
++            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
++            let failed = libc::fcntl(fd.as_raw_fd(), SET_SIGNAL, kick_signal()) != 0
++                || libc::fcntl(fd.as_raw_fd(), SET_OWNER, &raw const owner) != 0
++                || flags < 0
++                || libc::fcntl(
++                    fd.as_raw_fd(),
++                    libc::F_SETFL,
++                    flags | libc::O_ASYNC | libc::O_NONBLOCK,
++                ) != 0;
++            if failed {
++                return Err(std::io::Error::last_os_error());
++            }
++            Ok(fd)
++        }
++    }
++
++    /// Signals from here on, unless the processor rests.
++    pub fn on(&mut self) -> std::io::Result<()> {
++        if self.on || self.rests {
++            return Ok(());
++        }
++        let event = match &self.event {
++            Some(event) => event,
++            None => self.event.insert(Self::open()?),
++        };
++        // SAFETY: the descriptor is the thread's own event, and the request takes no argument.
++        if unsafe { libc::ioctl(event.as_raw_fd(), ENABLE, 0) } != 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        self.on = true;
++        Ok(())
++    }
++
++    pub fn off(&mut self) {
++        if let (true, Some(event)) = (self.on, &self.event) {
++            // SAFETY: as in `on`.
++            unsafe { libc::ioctl(event.as_raw_fd(), DISABLE, 0) };
++        }
++        self.on = false;
++    }
++
++    /// Whether the processor is to be left asleep in the machine.
++    pub fn rest(&mut self, rests: bool) {
++        self.rests = rests;
++        if rests {
++            self.off();
++        }
++    }
++}
++
++/// Has KVM ask for `most` nanoseconds at most, as one of `vm`'s processors
++/// halts, whether something came for it before its thread sleeps. A kernel
++/// that does not take it asks for as long as it did: each leap is then that
++/// much later, and no less right.
++pub fn poll(vm: &VmFd, most: u64) {
++    let asked = kvm_bindings::kvm_enable_cap {
++        cap: kvm_bindings::KVM_CAP_HALT_POLL,
++        args: [most, 0, 0, 0],
++        ..Default::default()
++    };
++    if let Err(error) = vm.enable_cap(&asked) {
++        tracing::debug!(%error, most, "how long a halted processor polls is not set");
++    }
++}
++
++/// How long this host's KVM polls so, for a machine that says nothing.
++pub fn polled() -> u64 {
++    std::fs::read_to_string("/sys/module/kvm/parameters/halt_poll_ns")
++        .ok()
++        .and_then(|value| value.trim().parse().ok())
++        .unwrap_or(200_000)
++}
++
++/// Whether this host lets a processor's thread be told of its own halts.
++pub fn possible() -> std::io::Result<()> {
++    Switches::open().map(drop)
++}
++
++#[cfg(test)]
++#[path = "lapse_tests.rs"]
++mod tests;
+diff --git a/worker/vmm/src/vm/lapse_tests.rs b/worker/vmm/src/vm/lapse_tests.rs
+new file mode 100644
+index 0000000..e498ecc
+--- /dev/null
++++ b/worker/vmm/src/vm/lapse_tests.rs
+@@ -0,0 +1,152 @@
++//! What tells whether anything of a machine is under way, and what has a
++//! halt seen as it begins.
++
++use super::*;
++
++/// A queue of four entries as its two sides keep it, in no machine.
++#[repr(C, align(4))]
++#[derive(Default)]
++struct Kept {
++    /// flags, the count offered, four entries, and up to where it was seen.
++    available: [u16; 7],
++    /// Two bytes for the used ring to start on four.
++    apart: u16,
++    /// flags, the count given back, four entries of eight bytes, and one more.
++    used: [u16; 19],
++}
++
++impl Kept {
++    fn ring(&self, role: Role, counts_seen: bool) -> Ring {
++        Ring::new(
++            role,
++            role != Role::Asks,
++            4,
++            counts_seen,
++            self.available.as_ptr().cast(),
++            self.used.as_ptr().cast(),
++        )
++        .expect("both rings are aligned")
++    }
++
++    fn set(&mut self, offered: u16, back: u16, seen: u16) {
++        self.available[1] = offered.to_le();
++        self.used[1] = back.to_le();
++        self.available[6] = seen.to_le();
++    }
++}
++
++#[test]
++fn a_request_holds_the_clocks_until_its_driver_has_seen_the_answer() {
++    let mut kept = Kept::default();
++    kept.set(5, 4, 4);
++    assert_eq!(kept.ring(Role::Asks, true).look(), Found::Owed);
++    kept.set(5, 5, 4);
++    assert_eq!(kept.ring(Role::Asks, true).look(), Found::Stirs);
++    kept.set(5, 5, 5);
++    assert_eq!(kept.ring(Role::Asks, true).look(), Found::Nothing);
++    kept.set(5, 5, 4);
++    assert_eq!(
++        kept.ring(Role::Asks, false).look(),
++        Found::Nothing,
++        "a driver that does not say what it saw is not asked"
++    );
++}
++
++#[test]
++fn buffers_that_wait_for_packets_hold_nothing_up_and_packets_out_do() {
++    let mut kept = Kept::default();
++    kept.set(4, 0, 0);
++    assert_eq!(kept.ring(Role::Gets, true).look(), Found::Nothing);
++    kept.set(4, 1, 0);
++    assert_eq!(kept.ring(Role::Gets, true).look(), Found::Stirs);
++    kept.set(9, 8, 0);
++    assert_eq!(kept.ring(Role::Gives, true).look(), Found::Owed);
++    kept.set(9, 9, 0);
++    assert_eq!(
++        kept.ring(Role::Gives, true).look(),
++        Found::Nothing,
++        "whether a driver saw its packet leave is its own matter"
++    );
++}
++
++#[test]
++fn a_driver_that_never_says_what_it_saw_is_asked_no_more() {
++    let mut kept = Kept::default();
++    kept.set(3, 3, 0);
++    let mut ring = kept.ring(Role::Asks, true);
++    for look in 1..UNSEEN {
++        assert_eq!(ring.look(), Found::Stirs, "look {look}");
++    }
++    assert_eq!(ring.look(), Found::Nothing);
++    kept.set(4, 3, 0);
++    assert_eq!(ring.look(), Found::Owed, "what it asks still counts");
++    kept.set(4, 4, 0);
++    assert_eq!(ring.look(), Found::Nothing);
++}
++
++#[test]
++fn a_page_is_sealed_in_its_size_and_starts_with_nothing_to_come() {
++    let shared = Shared::new().expect("a page");
++    assert_eq!(shared.page().next.load(Ordering::Relaxed), u64::MAX);
++    assert_eq!(shared.page().sent.load(Ordering::Relaxed), 0);
++    // SAFETY: the descriptor is the page's own, held by `shared`.
++    let cut = unsafe { libc::ftruncate(shared.handed()[0], 0) };
++    assert_eq!(cut, -1, "an asker cannot take the page from under the vmm");
++    shared.tell(9_000, 1_000, 1 << 32);
++    let page = shared.page();
++    assert_eq!(page.turn.load(Ordering::Relaxed), 2);
++    assert_eq!(page.machine.load(Ordering::Relaxed), 9_000);
++}
++
++/// A thread that has its switches told sleeps no longer than it takes the
++/// kernel to say so, and one whose switches are off sleeps its sleep out.
++#[test]
++fn a_thread_s_own_sleep_is_broken_as_it_begins() {
++    if let Err(error) = possible() {
++        crate::lacking::lacks(&format!(
++            "this host does not let a thread count its own switches ({error})"
++        ));
++        return;
++    }
++    super::super::vcpu::install();
++    let asleep = || {
++        let began = Instant::now();
++        let time = libc::timespec {
++            tv_sec: 0,
++            tv_nsec: 200_000_000,
++        };
++        // SAFETY: the time outlives the call, and what is left of it is not asked for.
++        unsafe { libc::nanosleep(&raw const time, std::ptr::null_mut()) };
++        began.elapsed()
++    };
++    let mut switches = Switches::default();
++    switches.on().expect("on");
++    for _ in 0..20 {
++        assert!(asleep() < Duration::from_millis(50), "broken as it begins");
++    }
++    switches.rest(true);
++    switches.on().expect("nothing, as it rests");
++    assert!(asleep() >= Duration::from_millis(200), "slept out");
++    switches.rest(false);
++    switches.on().expect("on again");
++    assert!(asleep() < Duration::from_millis(50));
++}
++
++#[test]
++fn the_last_processor_to_wait_is_the_one_that_leads() {
++    let table = |waits: &[bool], out: &[bool]| Table {
++        threads: vec![None; waits.len()],
++        waits: waits.to_vec(),
++        out: out.to_vec(),
++        round: None,
++        rounds: 0,
++    };
++    assert!(!table(&[true, false], &[false, false]).all_wait());
++    assert!(table(&[true, true], &[false, false]).all_wait());
++    assert!(
++        table(&[true, false], &[false, true]).all_wait(),
++        "one held out of the machine runs nothing"
++    );
++    assert!(table(&[true, false], &[false, false]).watched());
++    assert!(!table(&[true, false], &[false, true]).watched());
++}
+diff --git a/worker/vmm/src/vm/mod.rs b/worker/vmm/src/vm/mod.rs
+index 1e90998..d336244 100644
+--- a/worker/vmm/src/vm/mod.rs
++++ b/worker/vmm/src/vm/mod.rs
+@@ -3,6 +3,8 @@ pub mod bus;
+ pub mod comeback;
+ pub mod hotplug;
+ pub mod interrupts;
++#[cfg(target_arch = "x86_64")]
++pub mod lapse;
+ pub mod memory;
+ pub mod pci;
+ pub mod processors;
+@@ -187,6 +189,9 @@ pub struct Vm {
+     /// What puts the machine's memory back in its processors' sight once it
+     /// was taken out of it: none where this host's KVM cannot.
+     refill: Option<refill::Refill>,
++    /// Whether the machine lived on for a time lapse: its hour is its own
++    /// from then on, and a resume does not put the host's in its place.
++    lapsed: std::sync::atomic::AtomicBool,
+ }
+ 
+ impl Drop for Vm {
+@@ -1667,6 +1672,7 @@ impl Built {
+             running,
+             replugs,
+             refill,
++            lapsed: std::sync::atomic::AtomicBool::new(false),
+             processors,
+             root,
+             serial,
+@@ -2038,6 +2044,8 @@ impl Vm {
+     /// link went down meanwhile is joined again; the names of those that
+     /// cannot be had back, and the machine stays paused.
+     pub fn resume(&self) -> Result<(), Vec<String>> {
++        #[cfg(target_arch = "x86_64")]
++        self.lapse_end();
+         self.maker.joins.let_go();
+         let lost = {
+             let mut root = lock(&self.root);
+@@ -2050,6 +2058,7 @@ impl Vm {
+             return Err(lost);
+         }
+         if self.kernel
++            && !self.lapsed.load(std::sync::atomic::Ordering::Relaxed)
+             && let Err(error) = self.tell_resumed()
+         {
+             tracing::warn!("the machine is resumed without its clock put right: {error:#}");
+@@ -2071,6 +2080,112 @@ impl Vm {
+         Ok(())
+     }
+ 
++    /// What an asker shares with this machine for its time lapses, its
++    /// packets counted from now. Only while the machine is held paused.
++    #[cfg(target_arch = "x86_64")]
++    pub fn lapse_shared(&self) -> anyhow::Result<Arc<lapse::Shared>> {
++        lapse::possible()
++            .context("this host does not let the vmm see its machine's processors halt")?;
++        let shared = lapse::Shared::new().context("cannot make the page of a time lapse")?;
++        lapse::Run::meet_here(&shared, &lock(&self.root).rings());
++        Ok(Arc::new(shared))
++    }
++
++    /// Lets this machine, held paused, live on for one run of a time lapse
++    /// ([`lapse`]): its clocks go on from where they were held, and it is
++    /// held again by [`Vm::lapse_end`].
++    #[cfg(target_arch = "x86_64")]
++    pub fn lapse(
++        &self,
++        shared: Arc<lapse::Shared>,
++        asked: lapse::Asked,
++    ) -> anyhow::Result<Arc<lapse::Run>> {
++        let mut kept = lock(&self.still);
++        let still = kept
++            .as_ref()
++            .context("the machine's clocks were not kept when it was held")?;
++        self.maker.joins.let_go();
++        let (lost, rings) = {
++            let mut root = lock(&self.root);
++            root.thaw();
++            root.repair_lost();
++            (root.lost(), root.rings())
++        };
++        if !lost.is_empty() {
++            self.maker.joins.hold();
++            anyhow::bail!("cannot be had back from its storage: {}", lost.join(", "));
++        }
++        let pace = self.with_clocks(|vm, vcpus, helper| {
++            set_back(vm, vcpus, helper, still)?;
++            arch::pace::Pace::of(vm, vcpus)
++        })?;
++        let run = lapse::Run::new(
++            self.vm.clone(),
++            self.processors.vcpus().to_vec(),
++            self.refill.as_ref().map(refill::Refill::handle),
++            pace,
++            rings,
++            self.maker.guest.clone(),
++            shared,
++            asked,
++        )?;
++        run.tell()?;
++        *kept = None;
++        drop(kept);
++        // A halted processor's thread gives its host processor up at once,
++        // in place of asking for a while whether something came.
++        lapse::poll(&self.vm, 0);
++        self.lapsed
++            .store(true, std::sync::atomic::Ordering::Relaxed);
++        let run = self.processors.lapse().begin(run);
++        self.processors.resume();
++        Ok(run)
++    }
++
++    /// How many processors the machine was made with.
++    #[cfg(target_arch = "x86_64")]
++    pub fn processors(&self) -> usize {
++        self.processors.vcpus().len()
++    }
++
++    /// Ticks of the machine's TSC in a millisecond. Only while it is held.
++    #[cfg(target_arch = "x86_64")]
++    pub fn khz(&self) -> anyhow::Result<u64> {
++        self.with_clocks(|_, vcpus, _| {
++            let first = vcpus.first().context("the machine has no processor")?;
++            Ok(u64::from(first.get_tsc_khz()?))
++        })
++    }
++
++    /// Whether a run of a time lapse is under way.
++    #[cfg(target_arch = "x86_64")]
++    pub fn lapses(&self) -> bool {
++        self.processors.lapse().on()
++    }
++
++    /// Holds the machine still where a run of its time lapse has come to, if
++    /// one is under way, and answers what its processor 0's TSC reads there.
++    #[cfg(target_arch = "x86_64")]
++    pub fn lapse_end(&self) -> Option<u64> {
++        let lapse = self.processors.lapse();
++        if let Some(run) = lapse.stop() {
++            run.over(lapse::Outcome::Taken);
++            let paused = self.processors.pause();
++            lapse.end();
++            lapse::poll(&self.vm, lapse::polled());
++            self.maker.joins.hold();
++            if paused == vcpu::Paused::Whole {
++                match self.with_clocks(|vm, vcpus, _| arch::still(vm, vcpus)) {
++                    Ok(read) => *lock(&self.still) = Some(read),
++                    Err(error) => tracing::warn!(
++                        "the machine's clocks are not read as its time lapse is held: {error:#}"
++                    ),
++                }
++            }
++        }
++        lock(&self.still).as_ref().and_then(arch::Still::tsc)
++    }
++
+     /// Runs `with` on the machine, its processors and the helper of its
+     /// refill if it has one, held. Only while they are parked, as at a pause.
+     fn with_clocks<T>(
+@@ -2119,6 +2234,8 @@ impl Vm {
+     /// step took: the pause before it, each device, each processor, the
+     /// interrupt controllers.
+     pub fn save_timed(&self) -> anyhow::Result<(saved::State, Taken)> {
++        #[cfg(target_arch = "x86_64")]
++        self.lapse_end();
+         let mut steps: Taken = vec![(
+             String::from("pause"),
+             u128::from(self.paused_us.load(std::sync::atomic::Ordering::Relaxed)),
+diff --git a/worker/vmm/src/vm/pci.rs b/worker/vmm/src/vm/pci.rs
+index 577fc5a..da0e03b 100644
+--- a/worker/vmm/src/vm/pci.rs
++++ b/worker/vmm/src/vm/pci.rs
+@@ -67,6 +67,12 @@ pub trait Function: Send {
+     fn repair(&mut self) {}
+     /// Tells the driver once of what the function's queues hold.
+     fn announce(&self) {}
++    /// The function's queues, for a time lapse to see whether anything of it
++    /// is under way.
++    #[cfg(target_arch = "x86_64")]
++    fn rings(&self) -> Vec<super::lapse::Ring> {
++        Vec::new()
++    }
+ }
+ 
+ pub struct Config {
+@@ -542,6 +548,13 @@ impl Root {
+         self.functions().for_each(|function| function.thaw());
+     }
+ 
++    #[cfg(target_arch = "x86_64")]
++    pub fn rings(&mut self) -> Vec<super::lapse::Ring> {
++        self.functions()
++            .flat_map(|function| function.rings())
++            .collect()
++    }
++
+     pub fn save(&mut self) -> anyhow::Result<Vec<saved::Device>> {
+         self.save_timed(&mut Vec::new())
+     }
+diff --git a/worker/vmm/src/vm/refill.rs b/worker/vmm/src/vm/refill.rs
+index 1229030..e8167e0 100644
+--- a/worker/vmm/src/vm/refill.rs
++++ b/worker/vmm/src/vm/refill.rs
+@@ -130,6 +130,17 @@ impl Shared {
+     }
+ }
+ 
++/// The helper processor alone, for a machine's clocks to be set while its
++/// refill is held.
++#[derive(Clone)]
++pub struct Helper(Arc<Shared>);
++
++impl Helper {
++    pub fn hold(&self) -> MutexGuard<'_, VcpuFd> {
++        self.0.helper.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++}
++
+ /// The machine's refill: its helper processor and the thread that drives it.
+ pub struct Refill {
+     shared: Arc<Shared>,
+@@ -244,6 +255,11 @@ impl Refill {
+             .unwrap_or_else(PoisonError::into_inner)
+     }
+ 
++    /// The same, for as long as a time lapse of the machine needs it.
++    pub fn handle(&self) -> Helper {
++        Helper(self.shared.clone())
++    }
++
+     /// Pages put back so far, and passes that put back all there was.
+     pub fn filled(&self) -> (u64, u64) {
+         let state = self.shared.state();
+diff --git a/worker/vmm/src/vm/vcpu.rs b/worker/vmm/src/vm/vcpu.rs
+index d646b33..2ba857e 100644
+--- a/worker/vmm/src/vm/vcpu.rs
++++ b/worker/vmm/src/vm/vcpu.rs
+@@ -11,6 +11,8 @@ use tokio::sync::mpsc::UnboundedSender;
+ 
+ use super::Ending;
+ use super::bus::{Bus, lock};
++#[cfg(target_arch = "x86_64")]
++use super::lapse::{Lapse, Switches};
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum Wanted {
+@@ -289,6 +291,10 @@ pub struct Processors {
+     vcpus: Vec<Vcpu>,
+     share: Arc<std::sync::atomic::AtomicU64>,
+     throttler: Mutex<Option<JoinHandle<()>>>,
++    /// For the time in which none of them runs to be leapt over, when the
++    /// machine lives on for a time lapse.
++    #[cfg(target_arch = "x86_64")]
++    lapse: Arc<Lapse>,
+ }
+ 
+ /// How long one turn of a throttle is: the processors run its share of it
+@@ -308,14 +314,28 @@ impl Processors {
+             .into_iter()
+             .map(|vcpu| Arc::new(Mutex::new(vcpu)))
+             .collect();
++        #[cfg(target_arch = "x86_64")]
++        let lapse = Arc::new(Lapse::new(vcpus.len()));
+         let mut running = Vec::with_capacity(vcpus.len());
+         for (id, vcpu) in vcpus.iter().cloned().enumerate() {
+             let its_gate = gate.clone();
+             let buses = buses.clone();
+             let endings = endings.clone();
++            #[cfg(target_arch = "x86_64")]
++            let lapse = lapse.clone();
+             let spawned = spawn(
+                 std::thread::Builder::new().name(format!("virtax-cpu-{id}")),
+-                move || run(id, vcpu, &its_gate, &buses, &endings),
++                move || {
++                    run(
++                        id,
++                        vcpu,
++                        &its_gate,
++                        &buses,
++                        &endings,
++                        #[cfg(target_arch = "x86_64")]
++                        &lapse,
++                    );
++                },
+             );
+             match spawned {
+                 Ok(thread) => running.push(Processor { thread }),
+@@ -333,9 +353,16 @@ impl Processors {
+             vcpus,
+             share: Arc::new(std::sync::atomic::AtomicU64::new(1.0f64.to_bits())),
+             throttler: Mutex::new(None),
++            #[cfg(target_arch = "x86_64")]
++            lapse,
+         })
+     }
+ 
++    #[cfg(target_arch = "x86_64")]
++    pub fn lapse(&self) -> &Lapse {
++        &self.lapse
++    }
++
+     /// Lets the processors run only `share` of the time, from just above 0
+     /// to 1; 1 lets them run freely again. A paused machine stays paused.
+     pub fn throttle(&self, share: f64) {
+@@ -448,7 +475,11 @@ impl Processors {
+ impl Drop for Processors {
+     fn drop(&mut self) {
+         self.throttle(1.0);
++        #[cfg(target_arch = "x86_64")]
++        self.lapse.stop();
+         end_all(&self.gate, std::mem::take(&mut self.running));
++        #[cfg(target_arch = "x86_64")]
++        self.lapse.end();
+     }
+ }
+ 
+@@ -569,14 +600,27 @@ fn settle(id: usize, vcpu: &mut VcpuFd, buses: &Buses) -> Option<Ending> {
+     ending
+ }
+ 
+-fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSender<Ending>) {
++fn run(
++    id: usize,
++    cell: Vcpu,
++    gate: &Gate,
++    buses: &Buses,
++    endings: &UnboundedSender<Ending>,
++    #[cfg(target_arch = "x86_64")] lapse: &Lapse,
++) {
+     RUN.with(|run| run.set(lock(&cell).get_kvm_run()));
+     // SAFETY: pthread_self has no preconditions.
+     buses.psci.here(id, unsafe { libc::pthread_self() });
++    #[cfg(target_arch = "x86_64")]
++    let mut switches = Switches::default();
++    #[cfg(target_arch = "x86_64")]
++    lapse.here(id);
+     let ending = loop {
+         match gate.wanted_by(id) {
+             Wanted::Run => {}
+             Wanted::Pause => {
++                #[cfg(target_arch = "x86_64")]
++                switches.off();
+                 let mut vcpu = lock(&cell);
+                 // A start the machine was answered SUCCESS for is applied
+                 // before the pause, so that a state taken now has it.
+@@ -585,21 +629,45 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
+                     break Some(ending);
+                 }
+                 drop(vcpu);
+-                match gate.park(id) {
++                #[cfg(target_arch = "x86_64")]
++                lapse.out(id);
++                let wanted = gate.park(id);
++                #[cfg(target_arch = "x86_64")]
++                {
++                    lapse.back(id);
++                    switches.rest(false);
++                }
++                match wanted {
+                     Wanted::Stop => break None,
+                     _ => continue,
+                 }
+             }
+             Wanted::Stop => break None,
+         }
++        #[cfg(target_arch = "x86_64")]
++        if lapse.on() {
++            lapse.watched_by(&mut switches);
++        }
+         let mut vcpu = lock(&cell);
+         buses.psci.before_run(id, &vcpu);
+         match step(id, &mut vcpu, buses) {
+             Step::Went => {}
+-            Step::Interrupted => vcpu.set_kvm_immediate_exit(0),
++            Step::Interrupted => {
++                vcpu.set_kvm_immediate_exit(0);
++                #[cfg(target_arch = "x86_64")]
++                if lapse.on() {
++                    drop(vcpu);
++                    lapse.look(id, &mut switches);
++                }
++            }
+             Step::Ended(ending) => break Some(ending),
+         }
+     };
++    #[cfg(target_arch = "x86_64")]
++    {
++        switches.off();
++        lapse.gone(id);
++    }
+     RUN.with(|run| run.set(null_mut()));
+     tracing::debug!(?ending, "a processor stops");
+     if let Some(ending) = ending {
+diff --git a/worker/vmm/src/vm/vcpu_pause_tests.rs b/worker/vmm/src/vm/vcpu_pause_tests.rs
+index 3934877..17255d4 100644
+--- a/worker/vmm/src/vm/vcpu_pause_tests.rs
++++ b/worker/vmm/src/vm/vcpu_pause_tests.rs
+@@ -33,6 +33,8 @@ fn processors(gate: &Arc<Gate>, threads: Vec<JoinHandle<()>>) -> Arc<Processors>
+         vcpus: Vec::new(),
+         share: Arc::new(std::sync::atomic::AtomicU64::new(1.0f64.to_bits())),
+         throttler: Mutex::new(None),
++        #[cfg(target_arch = "x86_64")]
++        lapse: Arc::default(),
+     })
+ }
+ 
+diff --git a/worker/vmm/src/vm/virtio/mod.rs b/worker/vmm/src/vm/virtio/mod.rs
+index 9c421f8..0da4bec 100644
+--- a/worker/vmm/src/vm/virtio/mod.rs
++++ b/worker/vmm/src/vm/virtio/mod.rs
+@@ -825,11 +825,60 @@ impl Transport {
+     }
+ }
+ 
++/// What queue `index` of a device's `count` is for, by the device's kind,
++/// and whether packets go through it.
++#[cfg(target_arch = "x86_64")]
++fn role(kind: saved::Kind, index: usize, count: usize) -> (super::lapse::Role, bool) {
++    use super::lapse::Role;
++    match kind {
++        // A card's are pairs, in and out, and after them at most one of its
++        // driver's asks, whose answer it waits for without an interrupt.
++        saved::Kind::Net if index + 1 == count && count % 2 == 1 => (Role::Gives, false),
++        saved::Kind::Net if index.is_multiple_of(2) => (Role::Gets, true),
++        saved::Kind::Net => (Role::Gives, true),
++        saved::Kind::Vsock if index == 1 => (Role::Gives, false),
++        saved::Kind::Vsock => (Role::Gets, false),
++        saved::Kind::Block | saved::Kind::Assets | saved::Kind::Memory | saved::Kind::Balloon => {
++            (Role::Asks, false)
++        }
++    }
++}
++
+ impl Transport {
+     pub fn label(&self) -> &Label {
+         &self.label
+     }
+ 
++    /// The queues of a device its driver runs, each by its two sides' counts
++    /// in the machine's memory. One that lies elsewhere is no queue of a
++    /// device that runs.
++    #[cfg(target_arch = "x86_64")]
++    pub fn rings(&self) -> Vec<super::lapse::Ring> {
++        if !self.running() {
++            return Vec::new();
++        }
++        let max = self.backend.queue_size();
++        let seen = self.driver_features & RING_EVENT_IDX != 0;
++        let count = self.settings.len();
++        self.settings
++            .iter()
++            .enumerate()
++            .filter(|(_, setting)| setting.enabled && setting.fits(max, &self.memory).is_ok())
++            .filter_map(|(index, setting)| {
++                let at = |ring| self.memory.get_host_address(GuestAddress(ring)).ok();
++                let (role, card) = role(self.label.kind, index, count);
++                super::lapse::Ring::new(
++                    role,
++                    card,
++                    setting.size,
++                    seen,
++                    at(setting.avail)?,
++                    at(setting.used)?,
++                )
++            })
++            .collect()
++    }
++
+     fn running(&self) -> bool {
+         self.status & DRIVER_OK != 0 && self.status & NEEDS_RESET == 0
+     }
+@@ -1311,6 +1360,11 @@ impl Function for Transport {
+     fn config_changed(&mut self) {
+         Self::config_changed(self);
+     }
++
++    #[cfg(target_arch = "x86_64")]
++    fn rings(&self) -> Vec<super::lapse::Ring> {
++        Self::rings(self)
++    }
+ }
+ 
+ impl Drop for Transport {
+diff --git a/worker/vmm/tests/lapse.rs b/worker/vmm/tests/lapse.rs
+new file mode 100644
+index 0000000..7371536
+--- /dev/null
++++ b/worker/vmm/tests/lapse.rs
+@@ -0,0 +1,372 @@
++//! A time lapse of a whole machine: a Linux that ticks once a second lives an
++//! hour in seconds, misses no tick of it, has none before its time, and goes
++//! on at the world's pace when it is let go. A save that comes in the middle
++//! ends the lapse, and the machine is carried on from where it had come to.
++#![cfg(target_arch = "x86_64")]
++
++use std::os::fd::AsFd;
++use std::os::unix::net::UnixStream;
++use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
++
++use tokio::sync::mpsc;
++use virtax_machine::{
++    Block, BlockName, Blocks, Boot, By, Bytes, Machine, MachineId, Most, VolumeName,
++};
++use virtax_vmm::fitting::{self, Fittings};
++use virtax_vmm::proto::saved::State;
++use virtax_vmm::storage::Storage;
++use virtax_vmm::vm::lapse::{Asked, Outcome};
++use virtax_vmm::vm::{Backing, Beginning, Ending, Setup, Vm, memory};
++
++const PATIENCE: Duration = Duration::from_secs(60);
++const HOUR: u64 = 3600;
++const MEMORY: u64 = 512 << 20;
++
++fn wanted(name: &str) -> String {
++    std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
++}
++
++struct Console {
++    seen: Arc<Mutex<String>>,
++    cursor: usize,
++    asked: u32,
++}
++
++impl Console {
++    fn open() -> (Self, virtax_vmm::vm::serial::Output) {
++        let (out, mut written) = virtax_vmm::vm::serial::output();
++        let seen = Arc::new(Mutex::new(String::new()));
++        let filling = seen.clone();
++        tokio::spawn(async move {
++            while let Some(bytes) = written.recv().await {
++                let text = String::from_utf8_lossy(&bytes).into_owned();
++                print!("{text}");
++                filling
++                    .lock()
++                    .expect("the lock is not poisoned")
++                    .push_str(&text);
++            }
++        });
++        (
++            Self {
++                seen,
++                cursor: 0,
++                asked: 0,
++            },
++            out,
++        )
++    }
++
++    async fn wait(&mut self, wanted: &str) -> String {
++        let started = Instant::now();
++        loop {
++            {
++                let seen = self.seen.lock().expect("the lock is not poisoned");
++                let rest = &seen[self.cursor..];
++                let line = rest
++                    .find(wanted)
++                    .and_then(|at| Some((at, at + rest[at..].find('\n')?)));
++                if let Some((at, end)) = line {
++                    let line = rest[at..end].trim_end().to_owned();
++                    self.cursor += end;
++                    return line;
++                }
++            }
++            assert!(
++                started.elapsed() < PATIENCE,
++                "the machine never wrote {wanted:?}"
++            );
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++
++    /// What `command` writes in the machine, as words.
++    async fn said(&mut self, vm: &Vm, command: &str) -> Vec<String> {
++        self.asked += 1;
++        let mark = self.asked;
++        // Asked so that the line typed, which the console shows, is not taken for the answer.
++        type_line(vm, &format!("echo answer-$(({mark} + 0)): $({command})")).await;
++        let line = self.wait(&format!("answer-{mark}:")).await;
++        line.split_whitespace().skip(1).map(str::to_owned).collect()
++    }
++}
++
++async fn type_line(vm: &Vm, line: &str) {
++    let line = format!("{line}\n");
++    let mut rest = line.as_bytes();
++    while !rest.is_empty() {
++        rest = &rest[vm.type_in(rest)..];
++        if !rest.is_empty() {
++            tokio::time::sleep(Duration::from_millis(2)).await;
++        }
++    }
++}
++
++/// A machine to be, and all it is made of.
++struct Parts {
++    machine: Machine,
++    fittings: Fittings,
++    backing: Backing,
++    storage: Storage,
++    _directory: tempfile::TempDir,
++}
++
++impl Parts {
++    fn new(cpus: u32) -> Self {
++        let directory = tempfile::tempdir().expect("a directory");
++        let disk = directory.path().join("boot.ext4");
++        std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).expect("a disk of its own");
++        let boot = BlockName::from("boot");
++        let name = format!("virtax-inside-lapse-{cpus}");
++        let machine = Machine {
++            id: MachineId::from(name.as_str()),
++            cpus,
++            memory: Bytes(MEMORY),
++            most: Most {
++                cpus,
++                memory: Bytes(MEMORY),
++            },
++            blocks: Blocks {
++                first: Block {
++                    name: boot.clone(),
++                    volume: VolumeName::from(name.as_str()),
++                },
++                rest: Vec::new(),
++            },
++            boot: Boot {
++                by: By::Kernel,
++                block: boot.clone(),
++            },
++            nets: Vec::new(),
++        };
++        let fittings = Fittings {
++            interrupt_controller: fitting::InterruptController::GicV3,
++            seen: None,
++            boot: fitting::Boot::Kernel {
++                kernel: wanted("VIRTAX_TRY_KERNEL").into(),
++                command_line: "console=ttyS0 root=/dev/vda rw init=/init panic=-1".into(),
++                initramfs: None,
++            },
++            taps: [].into(),
++            memory: None,
++            files: [(boot, disk.display().to_string().into())].into(),
++            state: None,
++            assets: None,
++        };
++        Self {
++            machine,
++            fittings,
++            backing: Backing::File(Arc::new(memory::plain(MEMORY).expect("memory for it"))),
++            storage: Storage::new(
++                &directory.path().join("no-storage.sock"),
++                tokio::runtime::Handle::current(),
++            ),
++            _directory: directory,
++        }
++    }
++
++    /// The machine, booted, or carried on from `state`.
++    fn start(&self, state: Option<&State>) -> (Arc<Vm>, Console) {
++        let (console, out) = Console::open();
++        let (endings, _ended) = mpsc::unbounded_channel::<Ending>();
++        let setup = Setup {
++            machine: &self.machine,
++            fittings: &self.fittings,
++            memory: &self.backing,
++            storage: &self.storage,
++            assets: None,
++            out,
++            endings,
++        };
++        let beginning = state.map_or(Beginning::Boot, Beginning::Carry);
++        let vm = tokio::task::block_in_place(|| Vm::start(setup, beginning));
++        (Arc::new(vm.expect("the machine starts")), console)
++    }
++
++    /// The machine, up and ticking: one program writes down each second when
++    /// it is, and another writes to the disk every ten minutes or so and waits
++    /// until it is there.
++    async fn ticking(&self) -> (Arc<Vm>, Console) {
++        let (vm, mut console) = self.start(None);
++        console.wait("virtax-guest: up").await;
++        type_line(
++            &vm,
++            "(while :; do cut -d' ' -f1 /proc/uptime; sleep 1; done) > /ticks & \
++             (while :; do sleep 590; dd if=/dev/zero of=/written bs=1M count=8 conv=fsync 2>/dev/null; echo >> /writes; done) &",
++        )
++        .await;
++        tokio::time::sleep(Duration::from_secs(2)).await;
++        (vm, console)
++    }
++}
++
++/// What the machine says of its life: how long it is up, how often it ticked
++/// and wrote to its disk, and the shortest and the longest time between ticks.
++#[derive(Debug, Default)]
++struct Life {
++    up: f64,
++    ticks: f64,
++    writes: f64,
++    least: f64,
++    most: f64,
++}
++
++impl Life {
++    async fn of(vm: &Vm, console: &mut Console) -> Self {
++        const LIFE: &str = "cut -d' ' -f1 /proc/uptime; wc -l < /ticks; cat /writes 2>/dev/null | wc -l; \
++             awk 'NR > 1 { d = $1 - last; if (NR == 2 || d < least) least = d; if (d > most) most = d } \
++             { last = $1 } END { print least, most }' /ticks";
++        let words = console.said(vm, LIFE).await;
++        let numbers: Vec<f64> = words.iter().filter_map(|word| word.parse().ok()).collect();
++        let [up, ticks, writes, least, most] = numbers[..] else {
++            panic!("the machine said {words:?}");
++        };
++        Self {
++            up,
++            ticks,
++            writes,
++            least,
++            most,
++        }
++    }
++
++    /// Whether it ticked once a second since `before`, and at no other time.
++    /// A tick is a second and what it takes to start two programs, and the
++    /// machine's own count of its time has two digits after the point.
++    fn ticked_since(&self, before: &Self) {
++        let (lived, ticks) = (self.up - before.up, self.ticks - before.ticks);
++        assert!(
++            ticks > lived * 0.95 - 1.0 && ticks <= lived + 1.0,
++            "{ticks} ticks in {lived} s"
++        );
++        assert!(self.least > 0.985, "a tick came after {} s", self.least);
++        assert!(self.most < 1.5, "a tick came only after {} s", self.most);
++    }
++
++    /// Whether the machine goes at the world's pace: a second of its own for
++    /// each of ours.
++    async fn goes_on(vm: &Vm, console: &mut Console) {
++        let from = Instant::now();
++        let first = Self::of(vm, console).await.up;
++        tokio::time::sleep(Duration::from_secs(4)).await;
++        let its = Self::of(vm, console).await.up - first;
++        let ours = from.elapsed().as_secs_f64();
++        assert!(
++            its >= 3.98 && its <= ours + 0.02,
++            "{its} s of its own in {ours} s"
++        );
++    }
++}
++
++/// Has the machine, held paused, live on for `span` seconds of its own, and
++/// holds it again. How that ended, how often its clocks leapt, and how long
++/// it took.
++fn lapse(vm: &Vm, span: u64) -> (Outcome, u64, Duration) {
++    let began = Instant::now();
++    let shared = vm.lapse_shared().expect("this host can lapse time");
++    let from = vm.lapse_end().expect("the clocks of a held machine");
++    let khz = vm.khz().expect("the machine's clock has a pace");
++    let until = from + span * 1000 * khz;
++    let budget = Duration::from_secs(300);
++    let run = vm
++        .lapse(shared, Asked { until, budget })
++        .expect("the lapse begins");
++    // The asker's end, which nobody cuts short.
++    let (_asker, asked) = UnixStream::pair().expect("a pair of sockets");
++    let outcome = run.wait(asked.as_fd());
++    let leaps = run.came().leaps;
++    run.over(outcome);
++    drop(run);
++    let held = vm.lapse_end().expect("the machine is held again");
++    if outcome == Outcome::Reached {
++        assert!(held >= until, "it is held {} ticks early", until - held);
++        assert!(
++            held - until < khz * 1000,
++            "it is held {} ms late",
++            (held - until) / khz
++        );
++    }
++    (outcome, leaps, began.elapsed())
++}
++
++#[tokio::test(flavor = "multi_thread")]
++#[ignore = "boots a machine: needs KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT"]
++async fn an_hour_passes_in_seconds_with_every_tick_in_it() {
++    hour(1).await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++#[ignore = "boots a machine: needs KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT"]
++async fn an_hour_of_two_processors_passes_so_too() {
++    hour(2).await;
++}
++
++async fn hour(cpus: u32) {
++    virtax_program::logs();
++    let parts = Parts::new(cpus);
++    let (vm, mut console) = parts.ticking().await;
++    let before = Life::of(&vm, &mut console).await;
++
++    let living = vm.clone();
++    let (outcome, leaps, took) = tokio::task::spawn_blocking(move || {
++        let _ = living.pause();
++        lapse(&living, HOUR)
++    })
++    .await
++    .expect("the lapse is lived");
++    println!("\nvirtax-try: {cpus} processors: an hour in {took:?}, with {leaps} leaps");
++    assert_eq!(outcome, Outcome::Reached);
++    assert!(leaps >= HOUR, "each second between two ticks is leapt over");
++    assert!(took < Duration::from_secs(120), "an hour took {took:?}");
++
++    vm.resume().expect("the machine is let go");
++    let after = Life::of(&vm, &mut console).await;
++    println!("virtax-try: before {before:?}, after {after:?}");
++    let lived = after.up - before.up;
++    assert!(
++        (HOUR as f64..HOUR as f64 + 30.0).contains(&lived),
++        "it lived {lived} s"
++    );
++    after.ticked_since(&before);
++    assert_eq!(after.writes, 6.0, "times the disk was written to");
++    Life::goes_on(&vm, &mut console).await;
++    drop(console);
++    tokio::task::spawn_blocking(move || drop(vm))
++        .await
++        .expect("the machine goes");
++}
++
++#[tokio::test(flavor = "multi_thread")]
++#[ignore = "boots a machine: needs KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT"]
++async fn a_save_ends_a_lapse_and_the_machine_is_carried_on_from_where_it_had_come_to() {
++    virtax_program::logs();
++    let parts = Parts::new(2);
++    let (vm, mut console) = parts.ticking().await;
++    let before = Life::of(&vm, &mut console).await;
++
++    let living = vm.clone();
++    let lapsing = tokio::task::spawn_blocking(move || {
++        let _ = living.pause();
++        lapse(&living, 1000 * HOUR)
++    });
++    tokio::time::sleep(Duration::from_secs(3)).await;
++    let state = tokio::task::block_in_place(|| vm.save()).expect("the machine is saved");
++    let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(&state)).unwrap();
++    let (outcome, leaps, _) = lapsing.await.unwrap();
++    assert_eq!(outcome, Outcome::Taken);
++    drop(console);
++    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
++
++    let (vm, mut console) = parts.start(Some(&state));
++    let after = Life::of(&vm, &mut console).await;
++    println!("\nvirtax-try: saved after {leaps} leaps: before {before:?}, after {after:?}");
++    assert!(
++        after.up - before.up > 60.0,
++        "three seconds of a lapse are more than a minute"
++    );
++    after.ticked_since(&before);
++    Life::goes_on(&vm, &mut console).await;
++    drop(console);
++    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
++}
