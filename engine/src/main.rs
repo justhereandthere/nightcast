@@ -242,14 +242,14 @@ async fn run() -> anyhow::Result<()> {
             Ok(())
         }
         What::List => {
-            for short in store.all() {
-                say!(
-                    "{:<40} {:>3.0}%   {} of {} nights",
-                    short.id,
-                    short.odds.chance() * 100.0,
-                    short.odds.down,
-                    short.odds.of
-                );
+            let all = store.all();
+            let wide = all.iter().map(|short| short.id.len()).max().unwrap_or(0);
+            for short in all {
+                let dusk = short.hour + short.zone;
+                let until = dusk + short.length as i64;
+                let went = format!("{} of {}", short.odds.down, short.odds.of);
+                let when = format!("{}, {} to {}", tell::date(dusk), tell::clock(dusk), tell::clock(until));
+                say!("{:<wide$}  {when:<27} {:>3.0}%   {went} nights", short.id, short.odds.chance() * 100.0);
             }
             Ok(())
         }
