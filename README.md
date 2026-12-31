@@ -30,14 +30,14 @@ says:
 $ sudo -E nightcast forecast shop
 
   50%        It may well go down, at 03:00.
-             In 12 of 24 plausible nights. The true chance is between 34% and 66%, nine times in
-             ten. In 6 more it falls over and gets up again by itself.
+             In 12 of 24 plausible nights. The true chance is between 34% and 66%, nine times
+             in ten. In 6 more it falls over and gets up again by itself.
 
-  Why        At 03:00 node grows from 254 MB to 412 MB in 53 seconds. The server does not have that
-             much.
+  Why        At 03:00 node grows from 254 MB to 412 MB in 53 seconds. The server does not have
+             that much.
              Nothing is killed at first: the whole server stands still.
-             With at least 217 MB of memory left at 02:59 it goes down in none of 9 nights. With
-             less, in 12 of 15 nights.
+             With at least 217 MB of memory left at 02:59 it goes down in none of 9 nights.
+             With less, in 12 of 15 nights.
 
   See it     walk into night 2, a minute before it goes down
              nightcast visit shop-1231-221530 2
@@ -47,14 +47,14 @@ $ sudo -E nightcast forecast shop
              A restart before the night                       0%
              nightcast apply shop-1231-221530 2
 
-  And then   4 of these nights were lived on. In 3 it is back by itself after 1 to 3 minutes. In 1
-             it is still down 6 minutes later.
+  And then   4 of these nights were lived on. In 3 it is back by itself after 1 to 3 minutes.
+             In 1 it is still down 6 minutes later.
 
-  Check      A copy lived the same 5 min 27 s as the real server: 70 of 70 visitors got the answer
-             they really got, and its memory came within 1 MB.
+  Check      A copy lived the same 5 min 27 s as the real server: 70 of 70 visitors got the
+             answer they really got, and its memory came within 1 MB.
 
-  Took       13 min 15 s, for 262 hours of nights with 132,266 visitors. The server itself was only
-             captured, in 111 ms.
+  Took       13 min 15 s, for 262 hours of nights with 132,266 visitors. The server itself was
+             only captured, in 111 ms.
 ```
 
 ## Walk into the night
