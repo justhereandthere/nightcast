@@ -77,15 +77,18 @@ impl Store {
         self.busy() && self.place.join(MAKING).exists()
     }
 
+    /// Reads along from now on: with one that is being made from its beginning,
+    /// and with those that come after it.
     pub fn follow(&self) -> Following {
-        Following {
-            store: self.clone(),
-            open: None,
-            rest: Vec::new(),
-            skip: !self.tells(),
-            goes: false,
-            heard: Instant::now(),
+        let open = File::open(self.place.join(MAKING)).ok();
+        let mut following =
+            Following { store: self.clone(), open, rest: Vec::new(), goes: false, heard: Instant::now() };
+        // What is over is not told again. It stays open: so the next is known to be another.
+        if !self.tells() || following.behind() {
+            let _ = following.read();
+            following.rest.clear();
         }
+        following
     }
 
     /// Asks whoever makes a forecast here to stop, whichever program that is.
@@ -241,8 +244,6 @@ pub struct Following {
     store: Store,
     open: Option<File>,
     rest: Vec<u8>,
-    /// Whether what is there now is over and not to be told again.
-    skip: bool,
     /// Whether what was heard last has no end yet, and when that was.
     goes: bool,
     heard: Instant,
@@ -268,18 +269,19 @@ impl Following {
         Ok(lines)
     }
 
+    /// Whether another one is being told of by now than the one that is open.
+    fn behind(&self) -> bool {
+        let there = std::fs::metadata(self.store.place.join(MAKING)).ok().map(|about| about.ino());
+        let open = self.open.as_ref().and_then(|open| open.metadata().ok()).map(|about| about.ino());
+        there.is_some() && there != open
+    }
+
     fn written(&mut self) -> std::io::Result<Vec<String>> {
-        let path = self.store.place.join(MAKING);
-        let same = |open: &File| Some(open.metadata().ok()?.ino() == std::fs::metadata(&path).ok()?.ino());
-        if self.open.as_ref().is_none_or(|open| same(open) == Some(false)) {
-            let Ok(new) = File::open(&path) else { return Ok(Vec::new()) };
+        if self.behind() {
+            let Ok(new) = File::open(self.store.place.join(MAKING)) else { return Ok(Vec::new()) };
             let had = self.read()?;
             self.open = Some(new);
             self.rest.clear();
-            if std::mem::take(&mut self.skip) {
-                self.read()?;
-                self.rest.clear();
-            }
             if !had.is_empty() {
                 return Ok(had);
             }
@@ -328,6 +330,31 @@ mod tests {
         let known: Vec<_> =
             store.get("shop-1").unwrap().remedies.iter().map(|one| (one.number, one.done.is_some())).collect();
         assert_eq!(known, [(1, true), (2, false)]);
+        std::fs::remove_dir_all(place).unwrap();
+    }
+
+    #[test]
+    fn who_follows_before_anything_was_told_hears_the_first_from_its_beginning() {
+        let place = std::env::temp_dir().join(format!("nightcast-first-{}", std::process::id()));
+        let store = Store { place: place.clone() };
+        // So it is after the installation, and after a check, which tells of nothing.
+        drop(store.hold().unwrap());
+        let mut early = store.follow();
+        assert!(early.more().unwrap().is_empty());
+        let host = store.hold().unwrap();
+        let first = host.begin().unwrap();
+        first.tell(&doing("one"));
+        first.tell(&doing("two"));
+        assert_eq!(early.more().unwrap().len(), 2);
+        first.tell(&Event::Failed { why: "stopped".into() });
+        drop(host);
+        // Nor is anything lost of one that begins before whoever listens has looked once.
+        let mut late = store.follow();
+        let host = store.hold().unwrap();
+        host.begin().unwrap().tell(&doing("three"));
+        assert_eq!(late.more().unwrap(), [r#"{"type":"doing","what":"three"}"#]);
+        assert_eq!(early.more().unwrap(), [r#"{"type":"failed","why":"stopped"}"#]);
+        assert_eq!(early.more().unwrap(), [r#"{"type":"doing","what":"three"}"#]);
         std::fs::remove_dir_all(place).unwrap();
     }
 
