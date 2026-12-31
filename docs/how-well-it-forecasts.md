@@ -1,0 +1,127 @@
+# How well it forecasts
+
+A forecast is only worth what it gets right. There are three things to get right,
+and each has its own test here.
+
+| The question | The test |
+| --- | --- |
+| Does a copy do what the real server would? | It lives what the real server has lived, and the two are compared. |
+| Are the nights it lives like the nights to come? | A rule chosen on one server's log is tried on seven months of another's. |
+| Do both together give the right odds? | Evening after evening, copies live the nights that were forecast and then the one that comes. |
+
+## Does a copy do what the real server would?
+
+Every forecast ends with this test. While the copies live tonight, the real server
+goes on for some minutes. Then one more copy is made from the first capture. It
+lives those same minutes in time lapse, with the visitors who really came at the
+second they really came, and is held against the real server.
+
+Eight of them, on 31 December 2026:
+
+| | Lived again | Visitors who got the same answer | Memory left: real, copy | Disk left: real, copy |
+| --- | ---: | ---: | ---: | ---: |
+| The shop, with 40,000 orders | 11 min 19 s | 77 of 77 | 239, 239 MB | 9,590, 9,590 MB |
+| The shop, with 41,000 | 6 min 59 s | 117 of 117 | 238, 238 MB | 9,588, 9,588 MB |
+| The same, later | 6 min 24 s | 71 of 71 | 235, 235 MB | 9,588, 9,588 MB |
+| The shop, with 42,500 | 6 min 21 s | 116 of 116 | 233, 233 MB | 9,585, 9,585 MB |
+| The same, later | 5 min 48 s | 69 of 69 | 231, 231 MB | 9,585, 9,585 MB |
+| The same, later still | 5 min 27 s | 70 of 70 | 228, 229 MB | 9,585, 9,585 MB |
+| The till | 3 min 40 s | 50 of 50 | 389, 389 MB | 9,731, 9,731 MB |
+| The same, later | 3 min 34 s | 82 of 82 | 389, 389 MB | 9,731, 9,731 MB |
+
+A forecast whose copy did something else says so first of all: "Do not rely on
+this forecast."
+
+`nightcast check shop` does it again at any later time, for all the hours since.
+
+## Are the nights like those to come?
+
+Nightcast makes tonight from the last two weeks. Each past night is one that tonight
+may be like. It is scaled by how busy today has been compared with that day, and by
+some chance. And it is asked the more often, the closer it came to what the same
+weekday brought last week and the week before: a Friday night is told by nights like
+Fridays, without anybody saying which days are the weekend.
+[`tonight.rs`](../engine/src/tonight.rs) has the whole rule, on two pages.
+
+Three numbers in it could be chosen freely. They were chosen on the log of NASA's web
+server at the Kennedy Space Center, July and August 1995. Then the rule was fixed and
+tried once on a log it had never seen: that of the University of Saskatchewan's
+server, June to December 1995, 2.4 million requests.
+
+The servers in this test are models, of the two ways to go down that depend on who
+comes. One does so much work a second and is down once 30 seconds of work wait. The
+other loses a little memory to every visitor. Each comes in four sizes, some of them
+too small. A forecast is made at four hours of every day, for the twelve hours after.
+
+On the log it had never seen, that makes 6,320 forecasts, and the server went down in
+2,223 of them:
+
+| It said | How often | On average | The server really went down in |
+| --- | ---: | ---: | ---: |
+| 0 to 10% | 2,253 | 3% | 4% |
+| 10 to 30% | 1,219 | 20% | 19% |
+| 30 to 50% | 688 | 39% | 37% |
+| 50 to 70% | 740 | 58% | 56% |
+| 70 to 90% | 651 | 79% | 79% |
+| 90 to 100% | 769 | 97% | 95% |
+
+So when it says 39%, that is about what it is. The mean squared error, where 0 is
+perfect:
+
+| | too much work | too little memory | both |
+| --- | ---: | ---: | ---: |
+| Nightcast's rule | 0.167 | 0.066 | 0.117 |
+| The last two weeks as they were, all alike | 0.187 | 0.121 | 0.154 |
+| What came at the same hour the day before | 0.337 | 0.163 | 0.250 |
+| Always the rate of NASA's log | 0.279 | 0.222 | 0.250 |
+
+On NASA's own log, on which it was chosen, the rule is a little too worried in the
+middle: of the nights it gives 57%, 43 in a hundred go down.
+
+This is the second rule. The first took all past nights alike and allowed more chance,
+and was too worried: of the nights it gave 38%, 22 in a hundred went down. The demo
+showed it too. Its shop was given 29%, and none of the twelve nights after went down.
+
+[`exam.js`](exam.js) does all of this again in ten seconds, from the public logs.
+
+## Do both together give the right odds?
+
+The demo's shop has two weeks of visitors in its log, and its town has twelve more
+evenings. `nightcast exam shop` goes through them one by one. Each gets a forecast of
+its own, made of what the log would say by then. Then one more copy lives the night
+that really comes, in full.
+
+The shop with 44,000 orders is close to the edge, and mostly over it:
+
+| Evening | It said | What came | Visitors expected | Visitors who came |
+| --- | ---: | --- | ---: | ---: |
+| Thu 31 Dec | 92% | goes down at 03:00 | 6,075 | 4,867 |
+| Fri 1 Jan | 88% | goes down at 03:00 | 7,020 | 5,609 |
+| Sat 2 Jan | 92% | goes down at 03:00 | 6,624 | 5,491 |
+| Sun 3 Jan | 92% | goes down at 03:00 | 6,418 | 5,937 |
+| Mon 4 Jan | 92% | goes down at 03:00 | 7,472 | 5,315 |
+| Tue 5 Jan | 92% | goes down at 03:00 | 5,768 | 5,005 |
+| Wed 6 Jan | 83% | goes down at 03:00 | 4,911 | 4,591 |
+| Thu 7 Jan | 75% | falls and gets up again | 4,325 | 3,753 |
+| Fri 8 Jan | 88% | goes down at 03:00 | 4,683 | 5,277 |
+| Sat 9 Jan | 88% | goes down at 03:00 | 5,184 | 4,841 |
+| Sun 10 Jan | 88% | goes down at 03:00 | 5,615 | 4,144 |
+| Mon 11 Jan | 88% | goes down at 03:00 | 6,571 | 5,630 |
+
+It went down in 11 of 12 nights. The forecasts, added up, said 10.5. They gave the one
+night it got through the lowest odds of all. Their error is 0.059, where 0 is perfect.
+Always saying 92%, which nobody could know beforehand, has 0.076.
+
+On all evenings but one, fewer came than were expected. The two weeks that the log
+knows are those in which a space shuttle was launched, on 13 July 1995. The nights
+after were a third quieter.
+
+## What all this does not say
+
+- The demo's visitors are real people of 1995 and its shop is a small program. A
+  forecast of a large system with a database on another machine has been tried by
+  nobody yet.
+- Copies have no way out of their network. A server that has to ask somebody
+  outside in the night is forecast as if nobody answered.
+- What has never happened is not foreseen: a link on the front page of the news, a
+  deployment at midnight. The odds are those of an ordinary night.
