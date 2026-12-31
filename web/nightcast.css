@@ -1,0 +1,166 @@
+@font-face { font-family: Ysabeau; src: url(/fonts/ysabeau.woff2) format("woff2"); font-weight: 200 700; font-display: block }
+@font-face { font-family: B612; src: url(/fonts/b612.woff2) format("woff2"); font-weight: 400; font-display: swap }
+@font-face { font-family: B612; src: url(/fonts/b612-bold.woff2) format("woff2"); font-weight: 700; font-display: swap }
+@font-face { font-family: "B612 Mono"; src: url(/fonts/b612-mono.woff2) format("woff2"); font-display: swap }
+
+:root {
+  --deep: #050817;
+  --water: #080d24;
+  --line: #1d2751;
+  --moon: #f3eee2;
+  --pale: #b6bfe0;
+  --dim: #8a95c2;
+  --up: #a9bcf5;
+  --down: #ff8350;
+  --stumbles: #f2c14e;
+  --says: Ysabeau, "Gill Sans", "Segoe UI", sans-serif;
+  --reads: B612, "Segoe UI", system-ui, sans-serif;
+  --types: "B612 Mono", ui-monospace, Menlo, monospace;
+  --side: clamp(1.25rem, 4vw, 4rem);
+}
+
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+html { background: var(--deep); scroll-behavior: smooth }
+body { margin: 0; background: var(--water); color: var(--moon); font: 400 1.125rem/1.55 var(--says); -webkit-font-smoothing: antialiased; font-feature-settings: "lnum" }
+h1, h2, p, dl, dd, ol, ul, fieldset, pre { margin: 0; padding: 0; border: 0 }
+button, input, summary { font: inherit; color: inherit }
+button { cursor: pointer; background: none; border: 0; padding: 0; text-align: left }
+:focus-visible { outline: 2px solid var(--moon); outline-offset: 4px; border-radius: 3px }
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+
+/* The bar */
+.bar { position: absolute; z-index: 3; inset: 0 0 auto; display: flex; align-items: baseline; gap: 1.75rem; padding: 1.4rem var(--side) }
+.name { font-weight: 600; font-size: 1.3rem; letter-spacing: .005em }
+#whose { flex: 1; color: var(--pale); font-size: 1.05rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.quiet { font: 400 .8125rem/1 var(--reads); color: var(--pale); padding: .55rem .8rem; border: 1px solid color-mix(in srgb, var(--pale) 35%, transparent); border-radius: 99px; white-space: nowrap; transition: color .2s, border-color .2s, background .2s }
+.quiet:hover { color: var(--moon); border-color: var(--pale); background: rgb(255 255 255 / .05) }
+
+/* The sky */
+.sky { position: relative; height: max(38rem, 100svh); overflow: hidden; background: var(--deep) }
+.sky canvas { position: absolute; inset: 0; width: 100%; height: 100% }
+#front { touch-action: pan-y; outline-offset: -6px }
+.says, .ask { position: absolute; z-index: 2; left: var(--side); top: clamp(5rem, 12svh, 7.5rem); max-width: min(38rem, calc(100% - 2 * var(--side))) }
+.says { pointer-events: none }
+.chance { font-weight: 300; font-size: clamp(6rem, 15vw, 12.5rem); line-height: .78; letter-spacing: -.045em; font-variant-numeric: lining-nums }
+.chance small { font-size: .56em; letter-spacing: 0; margin-left: .06em; vertical-align: .4em; font-weight: 300 }
+.says h1 { font-weight: 400; font-size: clamp(1.7rem, 3.3vw, 2.75rem); line-height: 1.12; letter-spacing: -.008em; text-wrap: balance }
+.chance:not([hidden]) + h1 { margin-top: clamp(1rem, 2.4svh, 1.7rem) }
+.sure { margin-top: .7rem; color: var(--pale); font-size: 1.125rem; max-width: 32rem; text-wrap: balance }
+
+.key { position: absolute; z-index: 2; right: var(--side); bottom: 1.1rem; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .35rem 1.5rem; font: 400 .75rem/1.4 var(--reads); color: var(--pale); pointer-events: none }
+.key span { display: inline-flex; align-items: center; gap: .5rem }
+.key b { font-weight: 400 }
+.key i { width: 1.15rem; height: 2px; border-radius: 2px; background: var(--up) }
+.key .down { background: var(--down) }
+.key .stumbles { background: var(--stumbles) }
+.key .star { width: 3px; height: 3px; border-radius: 50%; background: var(--moon) }
+
+.card { position: absolute; z-index: 4; pointer-events: none; width: max-content; max-width: 19rem; padding: .8rem 1rem .85rem; border-radius: 10px; background: rgb(9 14 38 / .9); border: 1px solid rgb(182 191 224 / .22); font: 400 .8125rem/1.5 var(--reads); color: var(--pale) }
+.card strong { display: block; font: 500 1.15rem/1.25 var(--says); color: var(--moon); margin-bottom: .3rem }
+.card p + p { margin-top: .1rem }
+.card .ends { color: var(--moon) }
+
+/* Asking */
+.ask h1 { font-weight: 300; font-size: clamp(3rem, 7.5vw, 6rem); line-height: .95; letter-spacing: -.03em; margin-bottom: 1.6rem }
+.ask fieldset { display: grid; gap: .15rem; max-height: 34svh; overflow: auto; margin-left: -.75rem }
+.ask fieldset label { display: grid; grid-template-columns: auto 1fr; align-items: center; column-gap: .9rem; padding: .55rem .75rem; border-radius: 10px; cursor: pointer; font-size: 1.4rem; line-height: 1.2 }
+.ask fieldset label:hover { background: rgb(255 255 255 / .05) }
+.ask fieldset label:has(:checked) { background: rgb(169 188 245 / .13) }
+.ask fieldset label:has(:disabled) { opacity: .5; cursor: default }
+.ask fieldset small { grid-column: 2; font: 400 .8125rem/1.5 var(--reads); color: var(--pale) }
+.ask input[type="radio"] { appearance: none; width: 14px; height: 14px; margin: 0; border: 1.5px solid var(--pale); border-radius: 50% }
+.ask input[type="radio"]:checked { background: var(--moon); border-color: var(--moon); box-shadow: 0 0 0 4px rgb(243 238 226 / .15) }
+.ask details { margin-top: 1rem; font: 400 .875rem/1.4 var(--reads); color: var(--pale) }
+.ask summary { cursor: pointer; width: max-content; padding: .3rem 0 }
+.ask summary:hover { color: var(--moon) }
+.ask details label { display: flex; justify-content: space-between; align-items: center; gap: 1.5rem; max-width: 27rem; padding: .3rem 0 }
+.ask details input { width: 11rem; padding: .45rem .7rem; border-radius: 7px; border: 1px solid rgb(182 191 224 / .3); background: rgb(5 8 23 / .55); color: var(--moon); font-size: .875rem }
+.ask details input::placeholder { color: var(--dim); opacity: 1 }
+.go { margin-top: 1.5rem; padding: .85rem 1.6rem .9rem; border-radius: 99px; background: var(--moon); color: #0b1130; font-weight: 600; font-size: 1.2rem; line-height: 1.1; transition: background .2s }
+.go:hover { background: #fff }
+.go:disabled, .quiet:disabled { opacity: .5; cursor: default }
+.none { max-width: 26rem; color: var(--pale) }
+.wrong { margin-top: 1rem; color: #ffb597 }
+
+/* Under water */
+.below { position: relative; padding: clamp(3rem, 8vw, 6.5rem) var(--side) 7rem; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: clamp(3.5rem, 7vw, 6rem) clamp(1rem, 2.4vw, 2.5rem); max-width: 100rem; margin: 0 auto }
+.below section { grid-column: span 12; min-width: 0 }
+.below h2 { font-weight: 500; font-size: 1.125rem; line-height: 1.3; color: var(--dim); margin-bottom: 1rem }
+.below p { max-width: 34rem; text-wrap: pretty; color: var(--pale) }
+.below p + p { margin-top: .75rem }
+.below #missed { grid-column: 1 / -1; max-width: 48rem; padding-left: 1rem; border-left: 2px solid var(--dim) }
+.below .large { font-size: clamp(1.5rem, 2.5vw, 2.1rem); line-height: 1.22; color: var(--moon); letter-spacing: -.005em; text-wrap: balance }
+.small { font-size: 1rem }
+pre, code { font: 400 .8125rem/1.6 var(--types) }
+#kernel { margin-top: 1.4rem; padding-left: 1rem; border-left: 2px solid var(--down); color: var(--pale); white-space: pre-wrap; overflow-wrap: anywhere; max-width: 40rem }
+@media (min-width: 62rem) {
+  #why { grid-column: 1 / span 6 }
+  #help { grid-column: 7 / span 6 }
+  #trust { grid-column: 1 / span 6 }
+  #took { grid-column: 7 / span 6 }
+  .below:has(#trust[hidden]) #took { grid-column: 1 / -1 }
+  #nights { order: 1 }
+  #earlier { order: 2 }
+}
+
+#remedies { list-style: none; display: grid }
+#remedies li { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: .3rem 1.5rem; padding: 1.1rem 0 1.25rem; border-top: 1px solid var(--line) }
+#remedies li:last-child { border-bottom: 1px solid var(--line) }
+#remedies .what { font-size: 1.35rem; line-height: 1.2; color: var(--moon) }
+#remedies .typed { font: 400 1.05rem/1.35 var(--types); overflow-wrap: anywhere }
+#remedies .then { font-weight: 300; font-size: 2.6rem; line-height: .9; letter-spacing: -.03em; text-align: right; white-space: nowrap }
+#remedies .how { font: 400 .8125rem/1.5 var(--reads); color: var(--pale) }
+#remedies .do { justify-self: end }
+#remedies .done { justify-self: end; font: 400 .8125rem/1.5 var(--reads); color: var(--up) }
+#remedies .bars { grid-column: 1 / -1; display: flex; gap: 3px; height: 1.5rem; margin-top: .6rem }
+#remedies .bars i { flex: 1; max-width: 2.2rem; display: grid; grid-template-rows: 1fr 1fr; gap: 2px }
+#remedies .bars i::before, #remedies .bars i::after { content: ""; border-radius: 2px; background: var(--up); opacity: .75 }
+#remedies .bars .was-down::before, #remedies .bars .is-down::after { background: var(--down); opacity: 1 }
+#remedies .bars .is-open::after { background: none; opacity: 1; box-shadow: inset 0 0 0 1px var(--line) }
+#remedies .trying .what { color: var(--pale) }
+#help-how { margin-top: 1rem }
+
+table { border-collapse: collapse; font: 400 .8125rem/1.4 var(--reads); color: var(--pale); font-variant-numeric: tabular-nums }
+th { font-weight: 400; text-align: left; color: var(--dim); padding: 0 1.5rem .6rem 0; white-space: nowrap }
+td { padding: .5rem 1.5rem .5rem 0; border-top: 1px solid var(--line); white-space: nowrap }
+td.n, th.n { text-align: right }
+#trust-table { margin-top: 1.6rem; width: 100%; max-width: 34rem }
+#trust-table td:not(:first-child) { color: var(--moon) }
+.scroll { overflow-x: auto; margin-top: 1.5rem; max-height: 34rem; overflow-y: auto; scrollbar-color: var(--line) transparent }
+#nights-table { width: 100% }
+#nights-table thead th { position: sticky; top: 0; background: var(--water); z-index: 1 }
+#nights-table tbody tr { cursor: pointer }
+#nights-table tbody tr:hover td, #nights-table tbody tr[aria-selected="true"] td { background: rgb(169 188 245 / .08); color: var(--moon) }
+#nights-table .end::before { content: ""; display: inline-block; width: .9rem; height: 2px; margin-right: .6rem; vertical-align: .28em; border-radius: 2px; background: var(--up) }
+#nights-table .down .end { color: var(--moon) }
+#nights-table .down .end::before { background: var(--down) }
+#nights-table .stumbled .end::before { background: var(--stumbles) }
+.walk { display: flex; align-items: center; gap: 1rem; margin-top: 1.4rem; padding: .7rem .7rem .7rem 1.1rem; border-radius: 10px; background: rgb(5 8 23 / .7); border: 1px solid var(--line); width: max-content; max-width: 100% }
+.walk code { overflow-x: auto; white-space: nowrap; color: var(--moon) }
+
+#cost { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 1.5rem 2rem }
+#cost dt { font: 400 .8125rem/1.45 var(--reads); color: var(--pale) }
+#cost dd { font-weight: 300; font-size: 2.1rem; line-height: 1.05; letter-spacing: -.02em; margin-bottom: .3rem }
+#cost div { display: flex; flex-direction: column-reverse; justify-content: flex-end }
+
+#list { list-style: none; border-top: 1px solid var(--line); max-width: 48rem }
+#list button { display: grid; grid-template-columns: 5rem 1fr auto; gap: 1rem; align-items: baseline; width: 100%; padding: .8rem 0; border-bottom: 1px solid var(--line); font-size: 1.1rem }
+#list button:hover { color: #fff; background: rgb(169 188 245 / .05) }
+#list b { font-weight: 300; font-size: 1.7rem; line-height: 1; letter-spacing: -.02em }
+#list small { font: 400 .8125rem/1.4 var(--reads); color: var(--pale) }
+
+@media (max-width: 40rem) {
+  body { font-size: 1.0625rem }
+  .bar { gap: .9rem; padding-block: 1.1rem }
+  .key { left: var(--side); justify-content: flex-start; gap: .3rem 1.1rem }
+  .sky { height: max(40rem, 100svh) }
+  .says, .ask { top: 4.6rem }
+  .sure { font-size: 1.05rem }
+  #trust-table th, #trust-table td { white-space: normal; padding-right: .75rem }
+  #cost { grid-template-columns: 1fr 1fr; gap: 1.4rem 1rem }
+  #cost dd { font-size: 1.7rem }
+  #list button { grid-template-columns: 3.6rem 1fr }
+  #list small { grid-column: 2 }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } * { transition: none !important } }

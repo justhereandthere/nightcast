@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070b1d">
+<title>Nightcast</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b1230'/%3E%3Cpath d='M0 24h32v1a7 7 0 0 1-7 7H7a7 7 0 0 1-7-7z' fill='%23233064'/%3E%3Cpath d='M4 11c8 0 9 3 14 3s6-4 10-4' fill='none' stroke='%23dfe6ff' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M4 13c7 0 10 2 13 10' fill='none' stroke='%23ff7a45' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="preload" href="/fonts/ysabeau.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/b612.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/nightcast.css">
+<script type="module" src="/nightcast.js"></script>
+</head>
+<body>
+<header class="bar">
+  <button class="name" id="home" type="button">Nightcast</button>
+  <p id="whose"></p>
+  <button id="stop" class="quiet" type="button" hidden>Stop</button>
+  <button id="again" class="quiet" type="button" hidden>Forecast again</button>
+</header>
+
+<main>
+  <section class="sky" id="sky" aria-label="Tonight, as the copies lived it">
+    <canvas id="back" aria-hidden="true"></canvas>
+    <canvas id="front" tabindex="0" role="img" aria-label="Every line is one copy of the server living tonight. Its height is what the server has left."></canvas>
+
+    <div class="says" id="says" aria-live="polite">
+      <p class="chance" id="chance" hidden></p>
+      <h1 id="headline"></h1>
+      <p class="sure" id="sure"></p>
+    </div>
+
+    <form class="ask" id="ask" hidden>
+      <h1>Whose night?</h1>
+      <fieldset id="machines"><legend class="unseen">Machines</legend></fieldset>
+      <p class="none" id="none" hidden></p>
+      <details>
+        <summary>How to look</summary>
+        <label>Nights to live <input name="nights" type="number" min="1" max="200" value="24" inputmode="numeric"></label>
+        <label>The page that says it is up <input name="check" value="/" autocomplete="off" spellcheck="false"></label>
+        <label>Hours ahead <input name="hours" type="number" min="0.1" max="72" step="0.1" placeholder="until 07:00" inputmode="decimal"></label>
+        <label>Access log <input name="log" placeholder="found by itself" autocomplete="off" spellcheck="false"></label>
+        <label id="fix">A fix to try in copies <input name="try" placeholder="a command" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      </details>
+      <button class="go" type="submit">Forecast tonight</button>
+      <p class="wrong" id="wrong" role="alert" hidden></p>
+    </form>
+
+    <div class="card" id="card" hidden></div>
+    <p class="key" id="key" hidden>
+      <span><i class="up"></i>stays up</span>
+      <span id="key-stumbles" hidden><i class="stumbles"></i>falls and gets up</span>
+      <span><i class="down"></i>goes down</span>
+      <span id="key-star"><i class="star"></i><b></b></span>
+    </p>
+  </section>
+
+  <div class="below" id="below" hidden>
+    <p id="missed" hidden></p>
+
+    <section id="why">
+      <h2>Why</h2>
+      <p class="large" id="why-words"></p>
+      <p id="end"></p>
+      <p id="then"></p>
+      <p id="tipping"></p>
+      <p id="waits"></p>
+      <pre id="kernel" hidden></pre>
+    </section>
+
+    <section id="help">
+      <h2>What helps</h2>
+      <ol id="remedies"></ol>
+      <p class="small" id="help-how">Each is tried in fresh copies, on the same nights, those that went wrong first. Above: as it is. Below: with the remedy.</p>
+    </section>
+
+    <section id="trust">
+      <h2>Whether to believe it</h2>
+      <p class="large" id="trust-words"></p>
+      <table id="trust-table"></table>
+    </section>
+
+    <section id="nights">
+      <h2>The nights</h2>
+      <p>Pick one to see it in the sky. One that goes down can be walked into, a minute before it does.</p>
+      <div class="walk" id="walk" hidden><code></code><button class="quiet" type="button">Copy</button></div>
+      <div class="scroll"><table id="nights-table"></table></div>
+    </section>
+
+    <section id="took">
+      <h2>What it took</h2>
+      <dl id="cost"></dl>
+    </section>
+
+    <section id="earlier">
+      <h2>Earlier forecasts</h2>
+      <ul id="list"></ul>
+    </section>
+  </div>
+</main>
+<div class="unseen" id="heard" aria-live="polite"></div>
+</body>
+</html>
