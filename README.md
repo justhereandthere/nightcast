@@ -40,6 +40,7 @@ Nobody told Nightcast to look for certificates. [That forecast, and two more](do
 
 | You have | |
 | --- | --- |
+| A minute and a half | Watch **[the film](https://x.com/mcgrodeth/status/2138929257157972240)** |
 | Three minutes | Open **[nightcast.boxd.sh](https://nightcast.boxd.sh)** and press "Watch it live". Six copies of a small shop start on our server and live its night while you look. No account. If our server sleeps, boxd first asks whether you are human |
 | Half an hour | [Run it](#run-it) on a server of your own. On a new one, by these steps, it took 3 min 20 s to install, 3 min to open the demo's shop, 7 min 30 s to the odds and 8 min more for the fixes |
 | An evening | Read [how it works inside](docs/inside.md), [the change to virtax](patch/README.md) and [how well it forecasts](docs/how-well-it-forecasts.md) |
@@ -143,6 +144,20 @@ got, and its memory came within 1 MB. [All the numbers](docs/how-well-it-forecas
 - **More memory for a running machine**, tried on copies first and then given to the real one.
 - **A changed machine monitor** for the time lapse. virtax itself notices nothing of it: to
   the cluster such a copy is paused.
+
+## What is new
+
+Everything in this repository. All of it was written during the virtax Holiday Hackathon, and
+no code of ours from before went into it:
+
+- **The time lapse**: our change to virtax's machine monitor, 2,720 lines of Rust with its tests.
+- **The command line tool**: the copies, the visitors with their own TCP and HTTP, the verdicts,
+  the fixes, and the check of every forecast against the real server. Rust.
+- **The page, the two demo servers, and the exam** that measures how well it forecasts.
+
+Not ours are virtax itself, the Rust libraries named in [`engine/Cargo.toml`](engine/Cargo.toml),
+the Node image that the demos run on, two fonts, and the public access log that the visitors
+come from ([licences](#licence)).
 
 ## Questions
 
