@@ -5,7 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#070b1d">
-<title>Nightcast</title>
+<title>Nightcast: a weather forecast for your server</title>
+<meta name="description" content="24 real copies of a running server live tonight in fast-forward. So you know whether it goes down, when, why, and what helps.">
+<meta property="og:title" content="Nightcast: a weather forecast for your server">
+<meta property="og:description" content="24 real copies of a running server live tonight in fast-forward. So you know whether it goes down, when, why, and what helps.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b1230'/%3E%3Cpath d='M0 24h32v1a7 7 0 0 1-7 7H7a7 7 0 0 1-7-7z' fill='%23233064'/%3E%3Cpath d='M4 11c8 0 9 3 14 3s6-4 10-4' fill='none' stroke='%23dfe6ff' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M4 13c7 0 10 2 13 10' fill='none' stroke='%23ff7a45' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="preload" href="/fonts/ysabeau.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/b612.woff2" as="font" type="font/woff2" crossorigin>
@@ -17,6 +20,7 @@
   <button class="name" id="home" type="button">Nightcast</button>
   <p id="whose"></p>
   <button id="stop" class="quiet" type="button" hidden>Stop</button>
+  <button id="watch" class="quiet" type="button" hidden>Watch it live</button>
   <button id="again" class="quiet" type="button" hidden>Forecast again</button>
 </header>
 
@@ -49,6 +53,7 @@
 
     <div class="card" id="card" hidden></div>
     <p class="key" id="key" hidden>
+      <span class="what">Each line is a real copy of this server, living tonight in fast-forward. <a href="https://github.com/justhereandthere/nightcast">How it works</a></span>
       <span><i class="up"></i>stays up</span>
       <span id="key-stumbles" hidden><i class="stumbles"></i>falls and gets up</span>
       <span><i class="down"></i>goes down</span>

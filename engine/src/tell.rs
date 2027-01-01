@@ -541,24 +541,35 @@ pub fn became(night: &Told, hour: i64) -> String {
 fn sure(forecast: &Forecast) -> String {
     let odds = forecast.odds;
     let (low, high) = (odds.low * 100.0, odds.high * 100.0);
+    let all = odds.of;
+    if let Some(again) = &forecast.again {
+        // Nights that were picked say nothing new about the chance.
+        let alike = if again.alike == all { "All of them".into() } else { format!("{} of them", again.alike) };
+        let close = if again.alike < all { " The others did not: it is that close." } else { "" };
+        return format!(
+            "{all} new copies lived nights of this forecast once more. {alike} ended as they had before.{close}"
+        );
+    }
+    let lived = format!(
+        "{all} copies lived {}.",
+        if ahead(forecast) == "the night" { "tonight".into() } else { ahead(forecast) }
+    );
     let mut said = match odds.down {
-        0 => format!(
-            "It stays up in all {} plausible nights. That leaves a chance of at most {high:.0}%, nine times in ten.",
-            odds.of
-        ),
-        all if already(forecast) => format!("Nobody gets an answer from the first moment on, in any of {all} nights."),
-        all if all == odds.of => {
-            format!("In all {all} plausible nights. The true chance is at least {low:.0}%, nine times in ten.")
+        0 if forecast.stumbled > 0 => {
+            format!("{lived} None stayed down. That leaves a chance of at most {high:.0}%, nine times in ten.")
         }
-        some => format!(
-            "In {some} of {} plausible nights. The true chance is between {low:.0}% and {high:.0}%, nine times in ten.",
-            odds.of
-        ),
+        0 => format!("{lived} All of them stayed up. That leaves a chance of at most {high:.0}%, nine times in ten."),
+        _ if already(forecast) => format!("None of {all} copies answers anybody, from the first moment on."),
+        down if down == all => {
+            format!("{lived} All of them went down. The true chance is at least {low:.0}%, nine times in ten.")
+        }
+        down => {
+            format!("{lived} {down} went down. The true chance is between {low:.0}% and {high:.0}%, nine times in ten.")
+        }
     };
-    match forecast.stumbled {
-        0 => {}
-        some if odds.down > 0 => said.push_str(&format!(" In {some} more it falls over and gets up again by itself.")),
-        some => said.push_str(&format!(" It falls over in {some} of them.")),
+    if let some @ 1.. = forecast.stumbled {
+        let (more, fell) = (if odds.down > 0 { " more" } else { "" }, if some == 1 { "itself" } else { "themselves" });
+        said.push_str(&format!(" {some}{more} fell over and got up again by {fell}."));
     }
     said
 }
@@ -957,7 +968,7 @@ mod tests {
         let odds = Odds::of(8, 8);
         let down = |last| Forecast { odds, when: Some(When { middle: 1, first: 0, last }), ..Forecast::default() };
         assert_eq!(headline(&down(30)), "It is down already.");
-        assert!(sure(&down(30)).starts_with("Nobody gets an answer from the first moment on, in any of 8 nights."));
+        assert_eq!(sure(&down(30)), "None of 8 copies answers anybody, from the first moment on.");
         assert!(headline(&down(600)).starts_with("It goes down"));
     }
 

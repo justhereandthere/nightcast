@@ -231,6 +231,19 @@ pub struct Forecast {
     pub cost: Cost,
     #[serde(default)]
     pub kept: Option<Kept>,
+    /// Of which forecast these are some nights, lived once more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<Again>,
+}
+
+/// Nights of a forecast that new copies have lived once more.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Again {
+    pub of: String,
+    /// Which of its nights.
+    pub nights: Vec<usize>,
+    /// How many of them ended as they had before.
+    pub alike: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -430,9 +443,37 @@ pub async fn make(
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<Forecast> {
     let host = store.hold()?;
+    let told = aloud(&host, tell)?;
+    let asked = heeds(store, &stop);
+    let made = forecast(&cluster, &host, options, &told, stop).await;
+    asked.abort();
+    if let Err(error) = &made {
+        told(Event::Failed { why: format!("{error:#}") });
+    }
+    made
+}
+
+/// Has new copies of the capture that was kept for a forecast live some of its
+/// nights once more, and tells of that as of a forecast. The server itself is
+/// left alone.
+pub async fn again(cluster: Cluster, store: &Store, of: Forecast, stop: Arc<AtomicBool>) -> anyhow::Result<Forecast> {
+    let host = store.hold()?;
+    let told = aloud(&host, Arc::new(|_| {}))?;
+    let asked = heeds(store, &stop);
+    let made = once_more(&cluster, &host, &of, &told, stop).await;
+    asked.abort();
+    match &made {
+        Ok(forecast) => told(Event::Done { forecast: Box::new(forecast.clone()) }),
+        Err(error) => told(Event::Failed { why: format!("{error:#}") }),
+    }
+    made
+}
+
+/// Tells in the store, to whoever looks there, and to `tell`.
+fn aloud(host: &Host, tell: Tell) -> anyhow::Result<Tell> {
     let telling = host.begin()?;
-    let keeps = store.clone();
-    let told: Tell = Arc::new(move |event: Event| {
+    let keeps = host.store.clone();
+    Ok(Arc::new(move |event: Event| {
         // Kept before anybody hears of it, so that they find it.
         if let Event::Known { forecast } | Event::Done { forecast } = &event
             && let Err(error) = keeps.keep(forecast)
@@ -443,22 +484,18 @@ pub async fn make(
         }
         telling.tell(&event);
         tell(event);
-    });
-    let asked = tokio::spawn({
-        let (store, stop) = (store.clone(), stop.clone());
-        async move {
-            while !store.asked_to_stop() {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            stop.store(true, Ordering::Relaxed);
+    }))
+}
+
+/// Sets `stop` once somebody asks for that in the store.
+fn heeds(store: &Store, stop: &Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
+    let (store, stop) = (store.clone(), stop.clone());
+    tokio::spawn(async move {
+        while !store.asked_to_stop() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
-    });
-    let made = forecast(&cluster, &host, options, &told, stop).await;
-    asked.abort();
-    if let Err(error) = &made {
-        told(Event::Failed { why: format!("{error:#}") });
-    }
-    made
+        stop.store(true, Ordering::Relaxed);
+    })
 }
 
 /// Has the host for what is made under a name from now on. What is left of
@@ -567,7 +604,7 @@ async fn made(
     let lanes = options.lanes.unwrap_or_else(|| (processors.saturating_sub(2) / about.cpus.max(1) as usize).max(1));
     doing("making the copies");
     let copying = Instant::now();
-    let copies = copies(cluster, &point, &network, id, options.nights, tell).await?;
+    let copies = copies(cluster, &point, &network, id, options.nights, None, tell).await?;
     let copied = copying.elapsed();
     ensure!(!stop.load(Ordering::Relaxed), "stopped");
 
@@ -621,8 +658,6 @@ async fn made(
         nights.iter().find_map(|night| night.words.clone()).unwrap_or_default()
     );
 
-    let falls: Vec<Duration> = worst(&nights).filter_map(|night| night.at).map(Duration::from_secs_f64).collect();
-    let causes = causes(&nights);
     let cost = |forecast: &mut Forecast| {
         let all = || forecast.nights.iter().chain(forecast.remedies.iter().flat_map(|remedy| &remedy.nights));
         forecast.cost = Cost {
@@ -642,16 +677,6 @@ async fn made(
         length: length.as_secs(),
         zone,
         basis,
-        odds: odds(&nights),
-        stumbled: nights.iter().filter(|night| night.end == Ending::Stumbled).count(),
-        when: verdict::when(&falls),
-        tipping: causes.first().and_then(|(cause, _)| Measure::of(cause)).and_then(|what| tipping(&nights, what)),
-        causes,
-        nights,
-        remedies: Vec::new(),
-        rehearsal: None,
-        missed: Vec::new(),
-        cost: Cost::default(),
         kept: options.keep.then(|| Kept {
             point: work.point.id.to_string(),
             captured,
@@ -668,6 +693,7 @@ async fn made(
                 )
                 .collect(),
         }),
+        ..come_to(nights)
     };
     cost(&mut forecast);
     tell(Event::Known { forecast: Box::new(forecast.clone()) });
@@ -739,6 +765,99 @@ async fn made(
     }
     cost(&mut forecast);
     Ok(forecast)
+}
+
+async fn once_more(
+    cluster: &Cluster,
+    host: &Host,
+    of: &Forecast,
+    tell: &Tell,
+    stop: Arc<AtomicBool>,
+) -> anyhow::Result<Forecast> {
+    let started = Instant::now();
+    // As many as can be lived side by side: that is what there is to see.
+    let chosen = some(&of.nights, of.cost.lanes.clamp(4, 12));
+    let count = chosen.len();
+    let id = format!("{}-again", of.id);
+    tell(Event::Began { id: id.clone(), about: of.about.clone(), nights: count });
+    let mut work = later(cluster, host, of, "again", stop.clone()).await?;
+    Arc::get_mut(&mut work).context("nobody else has it yet")?.tell = tell.clone();
+    let lived = async {
+        let kept = of.kept.as_ref().context("the capture this forecast was made from was not kept")?;
+        tell(Event::Doing { what: "reading its past in a copy".into() });
+        let scout = cluster.copy(&work.point, &work.network, &id, "scout", None, None).await?;
+        cluster.resume(&scout.id).await?;
+        let history = past(cluster, &scout.id, &kept.logs).await?;
+        let _ = cluster.remove(&scout.id).await;
+        let (_, futures) =
+            tonight::futures(&history, of.hour, work.length, of.nights.len(), &kept.check, &kept.host, kept.seed);
+        let futures: Vec<Future> =
+            futures.into_iter().enumerate().filter(|(n, _)| chosen.contains(n)).map(|(_, future)| future).collect();
+        tell(Event::Doing { what: "making the copies".into() });
+        let copying = Instant::now();
+        // Set back to the hour the forecast's own nights began at.
+        let hour = Some(work.hour - 1_000_000_000);
+        let copies = copies(cluster, &work.point, &work.network, &id, count, hour, tell).await?;
+        let copied = copying.elapsed();
+        ensure!(!stop.load(Ordering::Relaxed), "stopped");
+        tell(Event::Based { basis: of.basis.clone() });
+        tell(Event::Dusk { hour: of.hour, zone: of.zone, length: of.length, lanes: of.cost.lanes });
+        let nights = play(&work, &futures, copies).await;
+        ensure!(!stop.load(Ordering::Relaxed), "stopped");
+        ensure!(nights.iter().any(|night| night.end != Ending::Lost), "no night came to an end");
+        anyhow::Ok((nights, copied))
+    };
+    let lived = lived.await;
+    cluster.clear(&id, None, None).await;
+    let (nights, copied) = lived?;
+    let cost = Cost {
+        captured_ms: of.cost.captured_ms,
+        copied_ms: copied.as_secs_f64() * 1e3,
+        took: started.elapsed().as_secs_f64(),
+        hours: nights.iter().map(|night| night.lived).sum::<f64>() / 3600.0,
+        requests: nights.iter().map(|night| night.answered + night.failed).sum(),
+        leaps: nights.iter().map(|night| night.leaps).sum(),
+        lanes: of.cost.lanes,
+    };
+    let alike = nights.iter().zip(&chosen).filter(|(night, n)| night.end == of.nights[**n].end).count();
+    Ok(Forecast {
+        id,
+        about: of.about.clone(),
+        hour: of.hour,
+        length: of.length,
+        zone: of.zone,
+        basis: of.basis.clone(),
+        cost,
+        again: Some(Again { of: of.id.clone(), nights: chosen, alike }),
+        ..come_to(nights)
+    })
+}
+
+/// A few nights that stand for all of them: as large a part of them goes down,
+/// stumbles, and stays up. In the order of their numbers.
+fn some(nights: &[Told], count: usize) -> Vec<usize> {
+    let mut all: Vec<usize> = (0..nights.len()).filter(|n| nights[*n].end != Ending::Lost).collect();
+    let ends = [Ending::Down, Ending::Stumbled, Ending::Dawn];
+    all.sort_by_key(|n| ends.iter().position(|end| *end == nights[*n].end));
+    let count = count.min(all.len());
+    let mut chosen: Vec<usize> = (0..count).map(|k| all[(2 * k + 1) * all.len() / (2 * count)]).collect();
+    chosen.sort_unstable();
+    chosen
+}
+
+/// What nights come to.
+fn come_to(nights: Vec<Told>) -> Forecast {
+    let falls: Vec<Duration> = worst(&nights).filter_map(|night| night.at).map(Duration::from_secs_f64).collect();
+    let causes = causes(&nights);
+    Forecast {
+        odds: odds(&nights),
+        stumbled: nights.iter().filter(|night| night.end == Ending::Stumbled).count(),
+        when: verdict::when(&falls),
+        tipping: causes.first().and_then(|(cause, _)| Measure::of(cause)).and_then(|what| tipping(&nights, what)),
+        causes,
+        nights,
+        ..Forecast::default()
+    }
 }
 
 /// Keeps what could not be found out, and why, once for each reason.
@@ -849,7 +968,12 @@ async fn find_log(cluster: &Cluster, machine: &virtax::MachineId, said: &[String
     let looks = LOGS
         .map(|path| format!("[ -s {path} ] && [ ! -c {path} ] && [ ! -p {path} ] && readlink -f {path}"))
         .join("; ");
-    let found = cluster.command(machine, &format!("{looks}; true")).await.map(|said| said.words).unwrap_or_default();
+    // What a program that runs has open by such a name is its log, wherever it keeps it: the longest, if it has several.
+    const HELD: &str = "for held in /proc/[0-9]*/fd/*; do readlink \"$held\"; done 2>/dev/null \
+        | grep -i 'access[^/]*$' | sort -u | while read -r file; do [ -s \"$file\" ] && [ -f \"$file\" ] && wc -c \"$file\"; done \
+        | sort -rn | sed 's/^ *[0-9]* //'";
+    let found =
+        cluster.command(machine, &format!("{HELD}; {looks}; true")).await.map(|said| said.words).unwrap_or_default();
     found
         .lines()
         .find(|path| path.starts_with('/') && !path.starts_with("/dev/") && !path.starts_with("/proc/"))
@@ -933,6 +1057,7 @@ async fn copies(
     network: &NetworkId,
     id: &str,
     count: usize,
+    hour: Option<i64>,
     tell: &Tell,
 ) -> anyhow::Result<Vec<Option<Waiting>>> {
     let start = Instant::now();
@@ -943,7 +1068,7 @@ async fn copies(
             (cluster.clone(), point.clone(), network.clone(), id.to_owned(), few.clone());
         making.spawn(async move {
             let _one = few.acquire_owned().await;
-            (n, cluster.copy(&point, &network, &id, &format!("night-{n}"), None, None).await)
+            (n, cluster.copy(&point, &network, &id, &format!("night-{n}"), hour, None).await)
         });
     }
     let mut copies: Vec<Option<Waiting>> = vec![None; count];
@@ -1499,6 +1624,23 @@ fn plan_statuses(history: &History, from: i64, until: i64) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_few_nights_stand_for_all_of_them() {
+        let end = |n: usize| match n % 4 {
+            1 | 3 => Ending::Down,
+            0 => Ending::Stumbled,
+            _ => Ending::Dawn,
+        };
+        let nights: Vec<Told> = (0..24).map(|n| Told { n, end: end(n), ..Told::default() }).collect();
+        let chosen = some(&nights, 6);
+        let of = |end| chosen.iter().filter(|n| nights[**n].end == end).count();
+        assert_eq!((chosen.len(), of(Ending::Down)), (6, 3));
+        assert!(of(Ending::Stumbled) > 0 && of(Ending::Dawn) > 0);
+        assert!(chosen.windows(2).all(|two| two[0] < two[1]));
+        assert_eq!(some(&nights[..2], 6), [0, 1]);
+        assert!(some(&[], 6).is_empty());
+    }
 
     #[test]
     fn a_night_ends_when_it_is_seven_there() {

@@ -81,9 +81,13 @@ enum What {
         /// Where to listen.
         #[arg(long, default_value = "127.0.0.1:8700")]
         listen: SocketAddr,
-        /// A machine that anybody who sees the page may ask a forecast of. May be given several times.
+        /// Lets anybody who sees the page have the nights of a kept forecast lived once more. That takes
+        /// copies of its capture: no server is touched, and all else still takes the key.
         #[arg(long)]
-        open: Vec<String>,
+        public: bool,
+        /// The forecast it opens with. Otherwise that is the newest.
+        #[arg(long, value_name = "FORECAST")]
+        first: Option<String>,
     },
     /// Make a small server with a past and a fault, to have something to forecast.
     Demo {
@@ -93,9 +97,9 @@ enum What {
         /// What is wrong with it.
         #[arg(long, value_enum, default_value = "backup")]
         fault: demo::Fault,
-        /// The time zone it is in, such as Africa/Lagos.
-        #[arg(long, default_value = "UTC")]
-        zone: String,
+        /// The time zone it is in, such as Africa/Lagos. Where it is evening by now when not given.
+        #[arg(long)]
+        zone: Option<String>,
         /// How long it has been up, with visitors. As long as makes its next backup a close call when not given.
         #[arg(long, value_parser = span)]
         aged: Option<Duration>,
@@ -255,11 +259,14 @@ async fn run() -> anyhow::Result<()> {
         }
         What::Visit { forecast, night, before, after } => visits(&store.get(&forecast)?, night, before, after).await,
         What::Apply { forecast, remedy, yes } => applies(&store, &store.get(&forecast)?, remedy, yes).await,
-        What::Serve { listen, open } => {
-            serve::serve(Cluster::connect().await?, store, listen, open, stopped(), |at| say!("{at}")).await
+        What::Serve { listen, public, first } => {
+            let guests = serve::Guests { public, first };
+            serve::serve(Cluster::connect().await?, store, listen, guests, stopped(), |at| say!("{at}")).await
         }
         What::Demo { name, fault, zone, aged, orders } => {
             let cluster = Cluster::connect().await?;
+            let zone = zone.unwrap_or_else(|| demo::evening(now() / 1_000_000_000).into());
+            say!("{name} is to be in {zone}");
             let live = std::io::stdout().is_terminal();
             let far = |lived: u64, of: u64| {
                 if live {

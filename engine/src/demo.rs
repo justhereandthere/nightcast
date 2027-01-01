@@ -195,6 +195,44 @@ pub struct Wanted {
     pub orders: u32,
 }
 
+/// A place where it is evening by now: the night of a server there is near,
+/// and takes minutes to forecast and not half an hour.
+pub fn evening(now: i64) -> &'static str {
+    // By the hours they are ahead of universal time in winter.
+    const PLACES: [(i64, &str); 24] = [
+        (-11, "Pacific/Pago_Pago"),
+        (-10, "Pacific/Honolulu"),
+        (-9, "America/Anchorage"),
+        (-8, "America/Los_Angeles"),
+        (-7, "America/Denver"),
+        (-6, "America/Mexico_City"),
+        (-5, "America/New_York"),
+        (-4, "America/Halifax"),
+        (-3, "America/Sao_Paulo"),
+        (-2, "America/Noronha"),
+        (-1, "Atlantic/Azores"),
+        (0, "Europe/London"),
+        (1, "Africa/Lagos"),
+        (2, "Africa/Johannesburg"),
+        (3, "Africa/Nairobi"),
+        (4, "Asia/Dubai"),
+        (5, "Asia/Karachi"),
+        (6, "Asia/Dhaka"),
+        (7, "Asia/Bangkok"),
+        (8, "Asia/Singapore"),
+        (9, "Asia/Tokyo"),
+        (10, "Australia/Brisbane"),
+        (11, "Pacific/Noumea"),
+        (12, "Pacific/Auckland"),
+    ];
+    const HALF_PAST_NINE: i64 = 21 * 3600 + 1800;
+    let far = |(ahead, _): &&(i64, &str)| {
+        let off = ((now + ahead * 3600).rem_euclid(DAY) - HALF_PAST_NINE).abs();
+        off.min(DAY - off)
+    };
+    PLACES.iter().min_by_key(far).map_or("UTC", |(_, place)| place)
+}
+
 /// Makes a server with a past; none at all when that fails, or `stop` is set
 /// before it is ready.
 pub async fn open(
@@ -371,6 +409,13 @@ pub async fn visit(cluster: &Cluster, name: &str, say: impl Fn(&str)) -> anyhow:
 mod tests {
     use super::*;
     use crate::history;
+
+    #[test]
+    fn it_is_evening_somewhere_at_any_hour() {
+        let ahead = |hour: i64| evening(1_798_761_600 + hour * 3600);
+        assert_eq!((ahead(7), ahead(12), ahead(21)), ("Pacific/Honolulu", "Asia/Tokyo", "Europe/London"));
+        assert_eq!((ahead(9), ahead(10)), ("Pacific/Pago_Pago", "Pacific/Noumea"));
+    }
 
     #[test]
     fn a_shop_opened_at_any_hour_has_a_close_call_ahead() {

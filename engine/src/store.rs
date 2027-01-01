@@ -157,6 +157,8 @@ impl Store {
         let mut all: Vec<Short> = entries
             .filter(|entry| entry.path().extension().is_some_and(|end| end == "json"))
             .filter_map(|entry| kept(&entry.path()))
+            // Nights that were lived once more say nothing new of their machine.
+            .filter(|forecast| forecast.again.is_none())
             .map(|forecast| Short {
                 id: forecast.id,
                 machine: forecast.about.id,

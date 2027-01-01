@@ -2,6 +2,7 @@
 //! opens it in a browser. Looking is free. What asks something of the cluster
 //! takes the key that is said when this starts.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,12 +40,21 @@ const FONTS: [(&str, &[u8]); 4] = [
 /// site's page can make a browser send here.
 const KEY: &str = "x-nightcast-key";
 
+/// How the page is for those who come without the key.
+pub struct Guests {
+    /// Whether they may have the nights of a forecast lived once more.
+    pub public: bool,
+    /// The forecast it opens with, when not with the newest.
+    pub first: Option<String>,
+}
+
 struct Desk {
     cluster: Cluster,
     store: Store,
     key: String,
-    /// The machines anybody may ask a forecast of, key or not.
-    open: Vec<String>,
+    guests: Guests,
+    /// When guests had nights lived once more.
+    asked: Mutex<VecDeque<Instant>>,
     /// The forecast that was begun from here last.
     making: Mutex<Option<JoinHandle<()>>>,
     /// Held while a remedy is done to a real server.
@@ -74,13 +84,20 @@ pub async fn serve(
     cluster: Cluster,
     store: Store,
     at: SocketAddr,
-    open: Vec<String>,
+    guests: Guests,
     stop: Arc<AtomicBool>,
     say: impl Fn(&str),
 ) -> anyhow::Result<()> {
     let key = store.key()?;
-    let desk =
-        Arc::new(Desk { cluster, store, key: key.clone(), open, making: Mutex::default(), doing: Arc::default() });
+    let desk = Arc::new(Desk {
+        cluster,
+        store,
+        key: key.clone(),
+        guests,
+        asked: Mutex::default(),
+        making: Mutex::default(),
+        doing: Arc::default(),
+    });
     let router = Router::new()
         .route("/", get(async || page("text/html; charset=utf-8", PAGE)))
         .route("/nightcast.css", get(async || page("text/css; charset=utf-8", STYLE)))
@@ -90,6 +107,7 @@ pub async fn serve(
         .route("/api/live", get(live))
         .route("/api/forecasts", post(begin))
         .route("/api/forecasts/{id}", get(one))
+        .route("/api/forecasts/{id}/again", post(once_more))
         .route("/api/forecasts/{id}/apply", post(apply))
         .route("/api/stop", post(end))
         .layer(CompressionLayer::new())
@@ -160,14 +178,17 @@ async fn desk_now(State(desk): Shared, headers: HeaderMap) -> Result<Json<Value>
     machines.sort_by(|a, b| a.name.cmp(&b.name));
     let machines: Vec<Value> = machines
         .iter()
-        .filter(|machine| knows || desk.open.contains(&machine.name))
+        .filter(|_| knows)
         .map(|machine| json!({ "about": forecast::about(machine), "runs": machine.phase == virtax::Phase::Running }))
         .collect();
     let store = desk.store.clone();
-    let (all, busy) =
+    let (mut all, busy) =
         tokio::task::spawn_blocking(move || (store.all(), store.tells())).await.map_err(anyhow::Error::from)?;
+    if let Some(at) = all.iter().position(|short| Some(&short.id) == desk.guests.first.as_ref()) {
+        all[..=at].rotate_right(1);
+    }
     Ok(Json(
-        json!({ "machines": machines, "forecasts": all, "busy": busy, "knows": knows, "version": env!("CARGO_PKG_VERSION") }),
+        json!({ "machines": machines, "forecasts": all, "busy": busy, "knows": knows, "public": desk.guests.public, "version": env!("CARGO_PKG_VERSION") }),
     ))
 }
 
@@ -224,6 +245,43 @@ async fn live(State(desk): Shared, headers: HeaderMap) -> Response {
     answer
 }
 
+/// Has the first nights of a forecast lived once more, by new copies of its
+/// capture. No server is touched by that, so it can be left to anybody.
+async fn once_more(State(desk): Shared, headers: HeaderMap, Path(id): Path<String>) -> Result<StatusCode, Refused> {
+    const AN_HOUR: usize = 20;
+    if !desk.guests.public {
+        may(&desk, &headers)?;
+    }
+    let of = desk.store.get(&id).map_err(|error| Refused(StatusCode::NOT_FOUND, format!("{error:#}")))?;
+    if of.kept.is_none() {
+        return Err(Refused(StatusCode::NOT_FOUND, "Its capture was not kept.".into()));
+    }
+    idle(&desk)?;
+    if !knows(&desk, &headers) {
+        let mut asked = desk.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        asked.retain(|when| when.elapsed() < Duration::from_secs(3600));
+        if asked.len() >= AN_HOUR {
+            let why = format!("Others have had nights lived {AN_HOUR} times in this hour. Try again in a few minutes.");
+            return Err(Refused(StatusCode::TOO_MANY_REQUESTS, why));
+        }
+        asked.push_back(Instant::now());
+    }
+    let (cluster, store) = (desk.cluster.clone(), desk.store.clone());
+    let making = tokio::spawn(async move {
+        let _ = forecast::again(cluster, &store, of, Arc::default()).await;
+    });
+    *desk.making.lock().unwrap_or_else(PoisonError::into_inner) = Some(making);
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// One at a time: each takes all the host has to spare.
+fn idle(desk: &Desk) -> Result<(), Refused> {
+    if desk.store.busy() {
+        return Err(Refused(StatusCode::CONFLICT, "This host is busy with another forecast, or with a check.".into()));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct Asked {
     machine: String,
@@ -244,14 +302,9 @@ async fn begin(State(desk): Shared, headers: HeaderMap, Json(asked): Json<Asked>
     let said = |words: Vec<String>| {
         words.into_iter().map(|word| word.trim().to_owned()).filter(|word| !word.is_empty()).collect::<Vec<_>>()
     };
+    may(&desk, &headers)?;
     let (logs, tries) = (said(asked.logs), said(asked.tries));
-    // A visitor of a machine that is open to all may only ask how its night will be.
-    if !desk.open.contains(&asked.machine) || !logs.is_empty() || !tries.is_empty() {
-        may(&desk, &headers)?;
-    }
-    if desk.store.busy() {
-        return Err(Refused(StatusCode::CONFLICT, "This host is busy with another forecast, or with a check.".into()));
-    }
+    idle(&desk)?;
     let wrong = |why: &str| Refused(StatusCode::BAD_REQUEST, why.into());
     let nights = asked.nights.unwrap_or(24);
     if !(1..=200).contains(&nights) {

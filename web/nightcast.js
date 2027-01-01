@@ -16,6 +16,7 @@ const page = {
   mode: 'empty', // empty, ask, live or done
   key: sessionStorage.getItem('nightcast-key') || '',
   knows: false,
+  public: false, // whether anybody may have a forecast's nights lived once more
   busy: false,
   machines: [],
   forecasts: [],
@@ -601,7 +602,7 @@ function sweeps(passed) {
   const over = cast.nights.filter((one) => one.end !== 'lost');
   const down = over.filter(fell).length;
   chance(down / Math.max(1, over.length));
-  $('sure').textContent = `${clock(sweep.at)} in ${many(over.length, 'plausible night')}. ${over.length - down} up${down ? `, ${down} down` : ''}.`;
+  $('sure').textContent = `${clock(sweep.at)}. ${many(over.length - down, 'copy', 'copies')} up${down ? `, ${down} down` : ''}.`;
   if (sweep.at >= cast.length) {
     sweep = null;
     conclude();
@@ -679,6 +680,7 @@ function show(mode) {
   $('key').hidden = mode === 'ask' || !cast.length;
   legend();
   $('stop').hidden = !goes || !page.knows;
+  $('watch').hidden = mode !== 'done' || goes || !page.public || !(full?.kept || full?.again);
   $('again').hidden = mode !== 'done' || page.busy || !page.machines.some((machine) => machine.about.id === cast.about?.id && machine.runs);
   whose();
   redraw();
@@ -694,7 +696,12 @@ function tell() {
   }
   then();
   $('missed').textContent = tight(words.missed ?? '');
-  $('missed').hidden = !words.missed;
+  $('missed').hidden = !words.missed && !full.again;
+  if (full.again) {
+    const whole = element('button', 'The whole forecast', { type: 'button', className: 'link' });
+    whole.onclick = () => open(full.again.of);
+    $('missed').replaceChildren('These nights were lived once more, for whoever wanted to see it. What helps, and whether to believe it, is in the whole forecast. ', whole);
+  }
   $('kernel').hidden = !words.last;
   $('kernel').textContent = words.last ?? '';
 
@@ -1074,7 +1081,27 @@ $('home').onclick = async () => {
     news = null;
   }
   follow();
-  if (page.mode !== 'live' && !page.busy) choose();
+  if (page.mode === 'live' || page.busy) return;
+  // Whoever may only look is not asked whose night it is to be.
+  if (page.knows || !page.forecasts.length) choose();
+  else await open(page.forecasts[0].id);
+};
+/** The nights that are shown, lived by new copies, or whatever is being lived for somebody else. */
+$('watch').onclick = async () => {
+  $('watch').disabled = true;
+  await desk();
+  page.asked = true;
+  if (page.busy) {
+    news?.close();
+    news = null;
+    follow();
+  } else {
+    follow();
+    const { why } = await ask(`/api/forecasts/${cast.full.again?.of ?? cast.id}/again`, {});
+    if (why) $('sure').textContent = why;
+    page.asked = !why;
+  }
+  $('watch').disabled = false;
 };
 $('stop').onclick = async () => {
   stopping(true);
@@ -1267,6 +1294,8 @@ function follow() {
     // Of a forecast whose beginning was not heard there is nothing to show, but
     // why the one that was asked for here has none.
     if (event.type !== 'began' && !page.following && !(event.type === 'failed' && page.asked)) return;
+    // Whoever reads is not torn away from it because somebody else wants to see something.
+    if (event.type === 'began' && !page.knows && !page.asked && page.mode === 'done') return;
     if (OF_IT.includes(event.type) && cast.id !== page.following) return;
     hears[event.type]?.(event);
     if (event.type === 'left' && page.mode === 'live') so();
