@@ -64,7 +64,7 @@ too small. A forecast is made at four hours of every day, for the twelve hours a
 On the log it had never seen, that makes 6,320 forecasts, and the server went down in
 2,223 of them:
 
-| It said | How often | On average | The server really went down in |
+| It said | How often | On average | The server then went down in |
 | --- | ---: | ---: | ---: |
 | 0 to 10% | 2,253 | 3% | 4% |
 | 10 to 30% | 1,219 | 20% | 19% |

@@ -2,37 +2,36 @@
 
 **A weather forecast for your server.**
 
-![A forecast: every line is a copy of the server living tonight](docs/page.jpg)
+![Twenty-four copies of one running server live tonight. At three in the morning twelve of them go down, twelve see the sun rise, and the forecast says 50%.](docs/tonight.webp)
 
-Your server is fine now. Will it still be at three in the morning?
+It is a quarter past eleven and your server is fine. At three in the morning it goes down.
+All your graphs are green, because nothing has happened yet.
 
-Nightcast captures a running [virtax](https://virtax.dev) machine, memory and
-all. Then 24 copies of it live 24 different tonights. Each copy gets through a whole
-night in about a minute and a half: the same program, with whatever it has been
-leaking all week, and visitors who come as they came on your real nights. At the end
-you know
+Nightcast goes and looks. It copies your running [virtax](https://virtax.dev) machine 24
+times, memory and all, and every copy lives a different tonight: the same programs with
+whatever they have been leaking all week, and visitors who come as they came on your real
+nights. A copy gets through the whole night in about a minute and a half. Then you know how
+many of them went down, when, of what, and what would have saved them.
 
-- **how likely** the server is to go down before morning, and how sure that is,
-- **when**, and what of, down to the error message its log will have,
-- **what then**: whether it gets up again by itself, or stays down until you come,
-- **the tipping point**: with at least so much memory left at 02:59, it stays up,
-- **what would help**, tried on fresh copies in the same nights,
-- **whether to believe it**: one more copy lives what the real server has lived
-  meanwhile, and the two are compared.
+**[Watch it happen](https://nightcast.boxd.sh)**: press "Watch it live", and six new copies
+of a server live their night in front of you. No account, nothing to install.
 
-Nothing is installed in your server and nothing in it is changed. It is captured,
-which takes about a second, and once more later on, to hold the forecast against it
-(`--no-check` leaves that out). Otherwise it is left alone.
+- **12 hours in 65 seconds.** Our change to virtax's machine monitor leaps over the time in
+  which nothing happens. Of 43,200 one-second timers in those hours all 43,200 fired, and
+  none too early.
+- **Where it said 39%, it was 37%.** Where it said 97%, it was 95%. That is from 6,320
+  forecasts on a log it had never seen: seven months of real visitors, on model servers.
+- **Your server is left alone.** Nothing is installed in it and nothing in it is changed.
+  It is captured, which takes about a second, and goes on.
 
-The page above is one way to read it. In a terminal, under the same skies in small, it
-says:
+## What it says
 
 ```text
 $ sudo -E nightcast forecast shop
 
   50%        It may well go down, at 03:00.
-             In 12 of 24 plausible nights. The true chance is between 34% and 66%, nine times
-             in ten. In 6 more it falls over and gets up again by itself.
+             24 copies lived tonight. 12 went down. The true chance is between 34% and 66%, nine
+             times in ten. 6 more fell over and got up again by themselves.
 
   Why        At 03:00 node grows from 254 MB to 412 MB in 53 seconds. The server does not have
              that much.
@@ -58,6 +57,72 @@ $ sudo -E nightcast forecast shop
              only captured, in 111 ms.
 ```
 
+So you know
+
+- **how likely** the server is to go down before morning, and how sure that is,
+- **when**, and what of, down to the error message its log will have,
+- **what then**: whether it gets up again by itself, or stays down until you come,
+- **the tipping point**: with so much memory left at 02:59, it stays up,
+- **what would help**, tried on fresh copies in the same nights, and one command that does
+  it to the real server,
+- **whether to believe it**: one more copy lives what the real server has lived meanwhile,
+  and the two are compared. For that the server is captured once more; `--no-check` leaves
+  it out.
+
+The same in a browser, with `nightcast serve`:
+
+![The same forecast as a page: every line is a copy of the server living tonight](docs/page.jpg)
+
+## Why not an alert?
+
+An alert goes off when something has happened, or when a number that you thought of gets
+too high. The second demo is a till. All night it has at least 388 MB of memory left, its
+disk is empty, and everybody gets an answer. No graph points anywhere. But the certificate
+it asks the bank with runs out tonight:
+
+```text
+$ sudo -E nightcast forecast till
+
+  100%       It goes down, at 02:14.
+             24 copies lived tonight. All of them went down. The true chance is at least 90%, nine
+             times in ten.
+
+  Why        It answers everybody with an error (502).
+             the bank cannot be asked: certificate has expired
+
+  With       `node /app/till.js renew`                        0%   nightcast apply till-1231-201645 2
+             A restart before the night                     100%   it does not help
+```
+
+Nobody told Nightcast to look for certificates. The copies lived until 02:14, and there it
+was. The remedy is a command of yours, tried on copies before it touches the server.
+
+## A program we did not write
+
+The shop and the till are ours, and made to fail. [Gitea](https://about.gitea.com) is not.
+This is version 29 from its own image on 512 MB, with the repositories of git, redis and curl
+in it. Its access log is switched on and it keeps its data in SQLite; all else is as it comes.
+
+```text
+$ sudo -E nightcast forecast gitea
+
+  0%         It may fall over on the way, at 00:00, and gets up again by itself.
+             24 copies lived tonight. None stayed down. That leaves a chance of at most 10%, nine
+             times in ten. 7 fell over and got up again by themselves.
+
+  Why        It runs, but answers nobody.
+
+  Visitors   In 24 of 24 nights somebody waits longer than a second for an answer. The longest was
+             19.8 s, at 00:00.
+
+  Check      A copy lived the same 34 min 14 s as the real server: 171 of 171 visitors got the
+             answer they really got, and it had as much memory left, to the megabyte.
+```
+
+At midnight Gitea has `git fsck` go through all its repositories. That is its default, and on
+a server this small hardly anybody else gets through in the meantime, for up to half a minute.
+Nightcast knows nothing of Gitea. It found the port and the log by looking at what the
+program has open, and the rest by living the night.
 ## Walk into the night
 
 A forecast that says "at three" can be looked at from inside. This is a shell in a
@@ -142,11 +207,12 @@ no leap passes that moment.
 
 The rule that makes tonight out of past nights was chosen on the log of one server.
 Then it was fixed and tried once on seven months of another's, which it had never
-seen. That made 6,320 forecasts:
+seen. The visitors in this exam are real, and the servers are models, since what a real one
+does is for the copies to find out. That made 6,320 forecasts:
 
 | It said, on average | 3% | 20% | 39% | 58% | 79% | 97% |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| The server really went down in | 4% | 19% | 37% | 56% | 79% | 95% |
+| The server then went down in | 4% | 19% | 37% | 56% | 79% | 95% |
 
 And every forecast checks itself against the real server before you act on it. The
 longest check was a whole night: the shop lived 8 hours and 26 minutes for real, and a
@@ -169,13 +235,13 @@ cd nightcast
 ```
 
 This builds the machine monitor with time lapse, puts it in place of the installed
-one, and builds `nightcast`. It takes about three minutes on 8 processors.
+one, and builds `nightcast`. It takes about four minutes on 8 processors.
 `./install.sh --undo` puts the monitor that was there before back. Then, with
 `VIRTAX_API` and `VIRTAX_API_KEY` set as for `vx`:
 
 ```sh
 sudo -E nightcast doctor             # is all there?
-sudo -E nightcast demo               # opens a small shop that has a problem tonight: 3 minutes
+sudo -E nightcast demo               # opens a small shop that has a problem tonight: 2 minutes
 sudo -E nightcast town &             # its visitors
 sudo -E nightcast forecast shop      # how will its night go? 6 minutes, and 8 for what would help
 sudo -E nightcast serve              # the same in a browser
@@ -184,9 +250,9 @@ sudo -E nightcast serve              # the same in a browser
 The demo is a real shop with a real past: it is set back by up to a day and a half
 and lives all of it, visited by people who came to NASA's web server in July 1995.
 Every night at three it backs up all its orders, and for that it reads them all into
-memory. At whatever hour you open it, tonight is a close call.
-`nightcast demo till --fault certificate` opens another one, where nothing looks
-wrong at all.
+memory. At whatever hour you open it, the shop is in a time zone where it is evening by
+then, and its next backup is a close call. `nightcast demo till --fault certificate` opens
+the till.
 
 ### Your own server
 
@@ -194,8 +260,8 @@ wrong at all.
 sudo -E nightcast forecast my-server
 ```
 
-It finds the port and the access log by itself, with the parts of it that were put away
-each night. If it does not, or if you want more:
+It finds the port by itself, and the access log that its programs have open, with the parts
+of it that were put away each night. If it does not, or if you want more:
 
 | | |
 | --- | --- |
@@ -221,6 +287,7 @@ Every evening at six, and only when there is something to worry about:
 | `nightcast check shop` | has a copy live all that the real one has lived since, and compares them |
 | `nightcast show`, `list` | forecasts that were made |
 | `nightcast clear` | removes the captures that are kept for visits |
+| `nightcast serve --public` | a page for everybody: guests may look, and have some nights lived once more on copies, 20 times an hour. They cannot start, change or stop anything |
 
 ## What it cannot do
 
@@ -240,7 +307,7 @@ Every evening at six, and only when there is something to worry about:
 
 | | |
 | --- | --- |
-| [`engine/`](engine/src) | The program: forecasts, visitors, verdicts, the page's server. Rust. Its 60 tests need no virtax: `cargo test` |
+| [`engine/`](engine/src) | The program: forecasts, visitors, verdicts, the page's server. Rust. Its 62 tests need no virtax: `cargo test` |
 | [`engine/probe/`](engine/probe/probe.c) | What runs in a copy and says how it is. C, without a library |
 | [`patch/`](patch) | Time lapse for virtax's machine monitor. Rust |
 | [`web/`](web) | The page. No framework and nothing loaded from elsewhere |
