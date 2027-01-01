@@ -269,6 +269,7 @@ async fn run() -> anyhow::Result<()> {
             demo::open(
                 &cluster,
                 &demo::Wanted { name: name.clone(), fault, zone, aged, orders },
+                &stopped(),
                 |step| say!("{step}"),
                 far,
             )

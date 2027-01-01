@@ -195,10 +195,12 @@ pub struct Wanted {
     pub orders: u32,
 }
 
-/// Makes a server with a past.
+/// Makes a server with a past; none at all when that fails, or `stop` is set
+/// before it is ready.
 pub async fn open(
     cluster: &Cluster,
     wanted: &Wanted,
+    stop: &Arc<AtomicBool>,
     say: impl Fn(&str),
     far: impl Fn(u64, u64),
 ) -> anyhow::Result<MachineId> {
@@ -218,19 +220,37 @@ pub async fn open(
         Fault::Certificate => ("/app/till.js", TILL, &[("TZ", wanted.zone.as_str())]),
     };
     let machine = cluster.demo(&wanted.name, file, env).await?;
-    let zone = cluster.command(&machine, "date +%z").await?;
+    let Err(error) = furnish(cluster, &machine, wanted, (file, program), stop, say, far).await else {
+        return Ok(machine);
+    };
+    // Half a server is of no use to anybody, and in the way of the next one of this name.
+    cluster.remove(&machine).await.with_context(|| format!("{error:#}, and what there is of it stays"))?;
+    anyhow::ensure!(!stop.load(Ordering::Relaxed), "stopped; what there was of {} is removed again", wanted.name);
+    Err(error)
+}
+
+/// Gives a new machine its program and its past.
+async fn furnish(
+    cluster: &Cluster,
+    machine: &MachineId,
+    wanted: &Wanted,
+    (file, program): (&str, &str),
+    stop: &Arc<AtomicBool>,
+    say: impl Fn(&str),
+    far: impl Fn(u64, u64),
+) -> anyhow::Result<()> {
+    let zone = cluster.command(machine, "date +%z").await?;
     let zone = forecast::zone(zone.words.trim()).context("it does not know what time it is")?;
     let made = now() / 1_000_000_000;
     let town = Town::new(made, zone)?;
     let aged = wanted.aged.map_or_else(|| town.close(made, backup(made, zone)), |aged| aged.as_secs() as i64);
     say("writing down who came these two weeks");
     let log = town.log(town.first, made - aged, zone);
-    cluster.write(&machine, "/data/access.log", log).await?;
-    cluster.write(&machine, file, program.as_bytes().to_vec()).await?;
-    cluster.command(&machine, OPENS).await.context("it does not open")?;
+    cluster.write(machine, "/data/access.log", log).await?;
+    cluster.write(machine, file, program.as_bytes().to_vec()).await?;
+    cluster.command(machine, OPENS).await.context("it does not open")?;
     say(&format!("living the {} hours since it was last started", aged / 3600));
-    live_up(cluster, &machine, &town, now() - aged * 1_000_000_000, |lived| far(lived, aged as u64)).await?;
-    Ok(machine)
+    live_up(cluster, machine, &town, now() - aged * 1_000_000_000, stop, |lived| far(lived, aged as u64)).await
 }
 
 /// Sets a machine back to `from` and has it live, visited, until its clock is
@@ -240,6 +260,7 @@ async fn live_up(
     machine: &MachineId,
     town: &Town,
     from: i64,
+    stop: &Arc<AtomicBool>,
     far: impl Fn(u64),
 ) -> anyhow::Result<()> {
     let address = cluster.set_back(machine, from).await?;
@@ -253,7 +274,7 @@ async fn live_up(
         let door = Door { machine: machine.to_string(), address, port: PORT };
         let lived = Arc::new(AtomicU64::new(0));
         let mut living = tokio::task::spawn_blocking({
-            let lived = Arc::clone(&lived);
+            let (lived, stop) = (Arc::clone(&lived), Arc::clone(stop));
             move || -> anyhow::Result<night::Night> {
                 let copy = night::Copy::join(&door, hour)?;
                 let asked = Asked {
@@ -264,7 +285,7 @@ async fn live_up(
                     over: Over::Never,
                     keep: false,
                 };
-                Ok(copy.live(&asked, &AtomicBool::new(false), |news| {
+                Ok(copy.live(&asked, &stop, |news| {
                     if let News::Sample(at, _) = news {
                         lived.store(at.as_secs(), Ordering::Relaxed);
                     }
