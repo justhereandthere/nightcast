@@ -2,17 +2,17 @@
 
 All of these are what Nightcast really said.
 
-## The till: nothing looks wrong
+## A cash register: nothing looks wrong
 
-The second demo is a till. All night it has at least 388 MB of memory left, its disk is empty,
+One of the two demos is a cash register, called `till`. All night it has at least 388 MB of memory left, its disk is empty,
 and everybody gets an answer. But the certificate it asks the bank with runs out tonight:
 
 ```text
 $ sudo -E nightcast forecast till
 
   100%       It goes down, at 02:14.
-             24 copies lived tonight. All of them went down. The true chance is at least 90%, nine
-             times in ten.
+             24 copies lived tonight. All of them went down. The true chance is at least 90%,
+             nine times in ten.
 
   Why        It answers everybody with an error (502).
              the bank cannot be asked: certificate has expired
@@ -27,7 +27,7 @@ touches the server.
 
 ## Gitea: a program we did not write
 
-The shop and the till are ours, and made to fail. [Gitea](https://about.gitea.com) is not. This
+The shop and the cash register are ours, and made to fail. [Gitea](https://about.gitea.com) is not. This
 is version 29 from its own image on 512 MB, with the repositories of git, redis and curl in it.
 Its access log is switched on and it keeps its data in SQLite; all else is as it comes. Its
 visitors are made up: who comes when is from the log of NASA's web server, and what they ask for
@@ -37,13 +37,13 @@ are Gitea's pages of these repositories.
 $ sudo -E nightcast forecast gitea
 
   0%         It may fall over on the way, at 00:00, and gets up again by itself.
-             24 copies lived tonight. None stayed down. That leaves a chance of at most 10%, nine
-             times in ten. 7 fell over and got up again by themselves.
+             24 copies lived tonight. None stayed down. That leaves a chance of at most 10%,
+             nine times in ten. 7 fell over and got up again by themselves.
 
   Why        It runs, but answers nobody.
 
-  Visitors   In 24 of 24 nights somebody waits longer than a second for an answer. The longest was
-             19.8 s, at 00:00.
+  Visitors   In 24 of 24 nights somebody waits longer than a second for an answer. The longest
+             was 19.8 s, at 00:00.
 
   Check      A copy lived the same 34 min 14 s as the real server: 171 of 171 visitors got the
              answer they really got, and it had as much memory left, to the megabyte.

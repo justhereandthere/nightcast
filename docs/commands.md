@@ -46,5 +46,5 @@ At six, and only when there is something to worry about:
 | --- | --- |
 | `nightcast doctor` | whether all is there |
 | `nightcast demo` | opens the shop, in a time zone where it is evening by now; `--zone Africa/Lagos` for another |
-| `nightcast demo till --fault certificate` | opens the till |
+| `nightcast demo till --fault certificate` | opens the cash register |
 | `nightcast town shop` | lets its visitors come, for as long as this runs |

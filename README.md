@@ -17,8 +17,8 @@ nightcast forecast my-server
 and it makes 24 copies of that server while it runs, with everything it has in memory. Every
 copy lives through the coming night in fast-forward, which takes a small shop little more than
 a minute, with visitors like those of your real nights. Then Nightcast counts. If 12 of the 24
-copies went down at 03:00, tonight's chance is 50%. You read what brought them down, and which
-fix kept fresh copies up.
+copies went down at 03:00, the chance that yours does is 50%. You read what brought them down,
+and which fix kept fresh copies up.
 
 The real server goes on meanwhile. Nothing is installed in it and nothing in it is changed.
 
@@ -31,10 +31,10 @@ The real server goes on meanwhile. Nothing is installed in it and nothing in it 
 | A load test | How a test server takes visitors that you made up |
 | **Nightcast** | What this very server does tonight, with what is in its memory right now. Its copies have already been there |
 
-Take the till in our demo. All night it has 388 MB of memory free, an empty disk and happy
-visitors, and no graph points anywhere. In all 24 copies it goes down at 02:14, because the
-certificate that it asks the bank with runs out then. Nobody told Nightcast to look for
-certificates. [That forecast, and two more](docs/examples.md)
+An example: one of our two demos is a cash register, called `till`. All night it has 388 MB of
+memory free, an empty disk and happy visitors. No graph shows that anything is wrong. In all 24
+copies it goes down at 02:14, because the certificate that it asks the bank with runs out then.
+Nobody told Nightcast to look for certificates. [That forecast, and two more](docs/examples.md)
 
 ## See for yourself
 
@@ -46,14 +46,15 @@ certificates. [That forecast, and two more](docs/examples.md)
 
 ## What it says
 
-This is the forecast from the picture above, word for word:
+This is the forecast from the picture above, word for word. It is about the other demo, a small
+web shop that backs up all its orders at three every night:
 
 ```text
 $ sudo -E nightcast forecast shop
 
   50%        It may well go down, at 03:00.
-             24 copies lived tonight. 12 went down. The true chance is between 34% and 66%, nine
-             times in ten. 6 more fell over and got up again by themselves.
+             24 copies lived tonight. 12 went down. The true chance is between 34% and 66%,
+             nine times in ten. 6 more fell over and got up again by themselves.
 
   Why        At 03:00 node grows from 254 MB to 412 MB in 53 seconds. The server does not have
              that much.
@@ -126,7 +127,7 @@ this exam are real, the servers are models. Of 6,320 forecasts:
 
 | It said, on average | 3% | 20% | 39% | 58% | 79% | 97% |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| It then went down in | 4% | 19% | 37% | 56% | 79% | 95% |
+| It went down in | 4% | 19% | 37% | 56% | 79% | 95% |
 
 And against a real server, the longest check was a whole night. The shop lived 8 hours and
 26 minutes, and a copy lived them again: 4,192 of 4,192 visitors got the answer they really
@@ -200,7 +201,7 @@ sudo -E nightcast serve              # the same in a browser
 The shop is a real program with a real past. It lives its last day and a half in time lapse,
 visited by people who came to NASA's web server in July 1995. Every night at three it backs up
 all its orders, and for that it reads them all into memory. Whenever you open it, its next
-backup is a close call. `nightcast demo till --fault certificate` opens the till.
+backup is a close call. `nightcast demo till --fault certificate` opens the cash register.
 
 For a server of your own it is one line. Nightcast finds the port and the access log by itself:
 
@@ -236,7 +237,7 @@ goes down.
 | [`engine/probe/`](engine/probe/probe.c) | What runs in a copy and says how it is. C, without a library |
 | [`patch/`](patch) | Time lapse for virtax's machine monitor. Rust |
 | [`web/`](web) | The page. No framework and nothing loaded from elsewhere |
-| [`demo/`](demo) | The shop, the till, and their visitors |
+| [`demo/`](demo) | The shop, the cash register, and their visitors |
 | [`docs/`](docs) | [Examples](docs/examples.md), [all commands](docs/commands.md), [how it works inside](docs/inside.md), and [how well it forecasts](docs/how-well-it-forecasts.md) with the exam to run again |
 
 ## Licence
