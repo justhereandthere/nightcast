@@ -9,8 +9,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# The virtax that Nightcast was made and tried with: v0.1.29.
-readonly TRIED=9b72aa87b587c453deee2bed14985a1e7dbb6124
+# The virtax that Nightcast was made and tried with: v0.1.29 and v0.1.30.
+readonly TRIED="9b72aa87b587c453deee2bed14985a1e7dbb6124 ffa62d95155b3dc170f036f0379750c07e4de904"
 readonly WORKER=/usr/local/bin/virtax-worker
 readonly MONITOR=/usr/local/bin/virtax-vmm
 readonly SOCKETS=/run/virtax/vmm
@@ -96,8 +96,8 @@ if [ "${1:-}" != --nightcast ]; then
     for patch in "$PWD"/patch/*.patch; do
         if git -C "$SOURCE" apply --check "$patch" 2>/dev/null; then fits=$patch; break; fi
     done
-    [ -n "$fits" ] || fail "The time lapse does not fit the virtax that runs here, ${commit:0:12}: the monitor has changed too much since v0.1.29.
-A new cluster gets that release with  version = \"0.1.29\"  under [release] in its cluster.toml."
+    [ -n "$fits" ] || fail "The time lapse does not fit the virtax that runs here, ${commit:0:12}: the monitor has changed too much since v0.1.30.
+A new cluster gets that release with  version = \"0.1.30\"  under [release] in its cluster.toml."
     git -C "$SOURCE" apply "$fits"
 
     # virtax says itself which Zig and which Rust it is built with.
@@ -114,8 +114,8 @@ A new cluster gets that release with  version = \"0.1.29\"  under [release] in i
     rust "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SOURCE/rust-toolchain.toml")"
     monitor() { (cd "$SOURCE" && PATH="$WORK/$zig:$PATH" VIRTAX_KERNEL_HEADERS="/lib/modules/$(uname -r)/build" cargo "$1" --package virtax-vmm "${@:2}"); }
 
-    if [ "$commit" != "$TRIED" ]; then
-        say "This is another virtax than v0.1.29, which Nightcast was made with. The time lapse fits it, and now its tests are run"
+    if [[ " $TRIED " != *" $commit "* ]]; then
+        say "This is another virtax than v0.1.29 and v0.1.30, which Nightcast was tried with. The time lapse fits it, and now its tests are run"
         monitor test --lib -- lapse
     fi
     say "Building the monitor that can lapse time: about two minutes on 8 processors"
