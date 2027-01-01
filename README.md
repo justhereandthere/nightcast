@@ -14,7 +14,8 @@ nights. A copy gets through the whole night in about a minute and a half. Then y
 many of them went down, when, of what, and what would have saved them.
 
 **[Watch it happen](https://nightcast.boxd.sh)**: press "Watch it live", and six new copies
-of a server live their night in front of you. No account, nothing to install.
+of a server live their night in front of you. No account, nothing to install. (If its server
+sleeps, boxd first asks whether you are human.)
 
 - **12 hours in 65 seconds.** Our change to virtax's machine monitor leaps over the time in
   which nothing happens. Of 43,200 one-second timers in those hours all 43,200 fired, and
@@ -241,9 +242,9 @@ one, and builds `nightcast`. It takes about four minutes on 8 processors.
 
 ```sh
 sudo -E nightcast doctor             # is all there?
-sudo -E nightcast demo               # opens a small shop that has a problem tonight: 2 minutes
+sudo -E nightcast demo               # opens a small shop that has a problem tonight: 3 minutes
 sudo -E nightcast town &             # its visitors
-sudo -E nightcast forecast shop      # how will its night go? 6 minutes, and 8 for what would help
+sudo -E nightcast forecast shop      # how will its night go? 7 minutes, and 8 for what would help
 sudo -E nightcast serve              # the same in a browser
 ```
 

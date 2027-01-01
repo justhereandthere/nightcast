@@ -545,7 +545,11 @@ fn sure(forecast: &Forecast) -> String {
     if let Some(again) = &forecast.again {
         // Nights that were picked say nothing new about the chance.
         let alike = if again.alike == all { "All of them".into() } else { format!("{} of them", again.alike) };
-        let close = if again.alike < all { " The others did not: it is that close." } else { "" };
+        let close = match all - again.alike {
+            0 => "",
+            1 => " The other did not: it is that close.",
+            _ => " The others did not: it is that close.",
+        };
         return format!(
             "{all} new copies lived nights of this forecast once more. {alike} ended as they had before.{close}"
         );
