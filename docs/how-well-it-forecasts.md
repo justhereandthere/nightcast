@@ -32,7 +32,15 @@ Eight of them, on 31 December 2026:
 A forecast whose copy did something else says so first of all: "Do not rely on
 this forecast."
 
-`nightcast check shop` does it again at any later time, for all the hours since.
+`nightcast check shop` does it again at any later time, for all the hours since. So
+the longest test was a whole night. One shop was captured at 21:33 and given 29%. It
+then lived its night in real time, with its backup at three, and stayed up. In the
+morning a copy lived the same 8 hours and 26 minutes in about a minute and a half:
+
+| | Lived again | Visitors who got the same answer | Memory left |
+| --- | ---: | ---: | --- |
+| The shop, a whole night | 8&nbsp;h&nbsp;26&nbsp;min | 4,192 of 4,192 | within 1&nbsp;MB |
+| The till | 3&nbsp;h&nbsp;7&nbsp;min | 2,504 of 2,504 | within 1&nbsp;MB |
 
 ## Are the nights like those to come?
 
@@ -112,9 +120,30 @@ It went down in 11 of 12 nights. The forecasts, added up, said 10.5. They gave t
 night it got through the lowest odds of all. Their error is 0.059, where 0 is perfect.
 Always saying 92%, which nobody could know beforehand, has 0.076.
 
-On all evenings but one, fewer came than were expected. The two weeks that the log
-knows are those in which a space shuttle was launched, on 13 July 1995. The nights
-after were a third quieter.
+The shop with 43,000 orders leaves more room for doubt:
+
+| Evening | It said | What came | Visitors expected | Visitors who came |
+| --- | ---: | --- | ---: | ---: |
+| Thu 31 Dec | 71% | goes down at 03:00 | 4,570 | 3,904 |
+| Fri 1 Jan | 88% | goes down at 03:00 | 5,438 | 4,193 |
+| Sat 2 Jan | 83% | goes down at 03:00 | 5,258 | 3,890 |
+| Sun 3 Jan | 88% | goes down at 03:00 | 5,178 | 4,630 |
+| Mon 4 Jan | 96% | goes down at 03:00 | 5,870 | 4,212 |
+| Tue 5 Jan | 83% | goes down at 03:00 | 4,706 | 3,918 |
+| Wed 6 Jan | 62% | stays up | 3,923 | 3,588 |
+| Thu 7 Jan | 25% | goes down at 03:00 | 3,431 | 3,160 |
+| Fri 8 Jan | 62% | goes down at 03:00 | 4,016 | 4,166 |
+| Sat 9 Jan | 50% | falls and gets up again | 3,924 | 3,682 |
+| Sun 10 Jan | 54% | stays up | 4,069 | 3,160 |
+| Mon 11 Jan | 83% | goes down at 03:00 | 5,283 | 4,381 |
+
+It went down in 9 of 12 nights, and the forecasts, added up, said 8.5. The three nights
+it got through were all given 62% or less. Once it was wrong the other way: at 25%, it
+went down. Their error is 0.153. Always saying 75% has 0.188.
+
+On every evening but Friday the 8th, fewer came than were expected. The two weeks that
+the log knows are those in which a space shuttle was launched, on 13 July 1995. The
+nights after were a third quieter.
 
 ## What all this does not say
 

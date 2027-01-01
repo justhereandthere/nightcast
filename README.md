@@ -147,8 +147,10 @@ seen. That made 6,320 forecasts:
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | The server really went down in | 4% | 19% | 37% | 56% | 79% | 95% |
 
-And every forecast checks itself against the real server before you act on it. [How
-well it forecasts](docs/how-well-it-forecasts.md) has all the numbers and how to get
+And every forecast checks itself against the real server before you act on it. The
+longest check was a whole night: the shop lived 8 hours and 26 minutes for real, and a
+copy lived them again. All 4,192 visitors got the answer they really got, and its memory
+came within 1 MB. [How well it forecasts](docs/how-well-it-forecasts.md) has all the numbers and how to get
 them again.
 
 ## Try it
@@ -178,9 +180,10 @@ sudo -E nightcast forecast shop      # how will its night go? 6 minutes, and 8 f
 sudo -E nightcast serve              # the same in a browser
 ```
 
-The demo is a real shop with a real past: it is set back a day and a half and lives
-it, visited by people who came to NASA's web server in July 1995. Every night at
-three it backs up all its orders, and for that it reads them all into memory.
+The demo is a real shop with a real past: it is set back by up to a day and a half
+and lives all of it, visited by people who came to NASA's web server in July 1995.
+Every night at three it backs up all its orders, and for that it reads them all into
+memory. At whatever hour you open it, tonight is a close call.
 `nightcast demo till --fault certificate` opens another one, where nothing looks
 wrong at all.
 
@@ -235,7 +238,7 @@ Every evening at six, and only when there is something to worry about:
 
 | | |
 | --- | --- |
-| [`engine/`](engine/src) | The program: forecasts, visitors, verdicts, the page's server. Rust. Its 50 tests need no virtax: `cargo test` |
+| [`engine/`](engine/src) | The program: forecasts, visitors, verdicts, the page's server. Rust. Its 51 tests need no virtax: `cargo test` |
 | [`engine/probe/`](engine/probe/probe.c) | What runs in a copy and says how it is. C, without a library |
 | [`patch/`](patch) | Time lapse for virtax's machine monitor. Rust |
 | [`web/`](web) | The page. No framework and nothing loaded from elsewhere |

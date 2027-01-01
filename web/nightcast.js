@@ -95,6 +95,19 @@ function skies(after) {
 const low = (height) => Math.exp(-3.4 * height);
 const bright = ([r, g, b]) => (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
 
+/** How bright the sky is behind a place in it. */
+function behind(across, up) {
+  const [over, horizon] = skies((across / view.wide) * (cast.length || 43200));
+  const part = low(clamp((view.sea - up) / view.sea, 0, 1));
+  return bright(over.map((c, i) => mix(c, horizon[i], part)));
+}
+
+/** By day, what is drawn near the horizon is as dark as the lines are there, and what is above that is whiter than at night. */
+function ink(rgb, across, up) {
+  const light = up < view.sea ? behind(across, up) : 0;
+  return light > 0.45 ? '8 14 44' : light > 0.3 ? '251 250 246' : rgb;
+}
+
 // ---------------------------------------------------------------- where things are
 
 const back = $('back').getContext('2d');
@@ -218,7 +231,9 @@ function paint() {
   back.fillStyle = deep;
   back.fillRect(0, sea, wide, high - sea);
 
-  stars();
+  const words = worded();
+  legible(words);
+  stars(words);
   // The water's own light: short strokes, closer together towards the horizon.
   const drop = dice(11);
   glints = [];
@@ -266,20 +281,24 @@ function worded() {
   return { places, right, down: Math.max(0, ...said.map((line) => line[3])) };
 }
 
-function stars() {
+/** What is said in small stands out by day as well. */
+function legible({ right, down }) {
+  const bar = document.querySelector('header').offsetHeight;
+  const light = Math.max(...[0, right / 2, right].map((across) => behind(across, down)), behind(view.wide, bar));
+  document.documentElement.style.setProperty('--said', `color-mix(in srgb, #fbfaf6 ${Math.round(clamp((light - 0.26) * 10, 0, 1) * 100)}%, var(--pale))`);
+}
+
+function stars({ places, down }) {
   const all = cast.expected.reduce((sum, some) => sum + some, 0);
   perStar = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 5000, 20000].find((each) => all / each <= view.wide / 2) ?? 100000;
   const roll = dice(cast.hour + 3);
-  const { places, down } = worded();
   const slot = view.wide / Math.max(1, cast.expected.length);
   const hides = (across, up) => places.some(([left, top, right, bottom]) => across > left && across < right && up > top && up < bottom);
   const star = (across, up, size, alpha, other) => {
     // Behind a letter it would be read as part of it. Its hour says something, its height does not.
     for (let step = 1; step < 6 && hides(across, up); step++) up = mix(down + 12, view.sea * 0.94, (other * step * 1.618) % 1);
     const height = (view.sea - up) / view.sea;
-    const [over, horizon] = skies((across / view.wide) * (cast.length || 43200));
-    const light = bright(over.map((c, i) => mix(c, horizon[i], low(height))));
-    back.globalAlpha = alpha * clamp(1 - light * 2.6, 0, 1) * clamp(height * 5, 0.15, 1);
+    back.globalAlpha = alpha * clamp(1 - behind(across, up) * 2.6, 0, 1) * clamp(height * 5, 0.15, 1);
     back.beginPath();
     back.arc(across, up, size, 0, 7);
     back.fill();
@@ -322,9 +341,7 @@ const fell = (one) => one.end === 'down' && one.at !== null && one.shown >= one.
 function lines(rgb, dark, alpha) {
   const colour = front.createLinearGradient(0, 0, view.wide, 0);
   for (let stop = 0; stop <= 24; stop++) {
-    const [over, horizon] = skies((stop / 24) * (cast.length || 1));
-    const light = bright(over.map((c, i) => mix(c, horizon[i], low(0.24))));
-    const day = clamp((light - 0.2) * 5, 0, 1);
+    const day = clamp((behind((stop / 24) * view.wide, view.sea * 0.76) - 0.2) * 5, 0, 1);
     colour.addColorStop(stop / 24, `rgb(${rgb.map((c, i) => Math.round(mix(c, dark[i], day))).join(' ')} / ${mix(alpha, Math.min(1, alpha * 1.25), day)})`);
   }
   return colour;
@@ -360,11 +377,12 @@ function spot(rgb, across, up, size) {
   front.drawImage(glow(rgb), across - size, up - size, size * 2, size * 2);
 }
 
-function label(words, across, up, { size = 12, bold = false, align = 'left', colour = 'rgb(216 223 246)', alpha = 1 } = {}) {
+function label(words, across, up, { size = 12, bold = false, align = 'left', rgb = '216 223 246', alpha = 1 } = {}) {
+  const colour = ink(rgb, across, up);
   front.font = `${bold ? 700 : 400} ${size}px B612, "Segoe UI", sans-serif`;
   front.textAlign = align;
-  front.fillStyle = colour;
-  front.globalAlpha = alpha;
+  front.fillStyle = `rgb(${colour})`;
+  front.globalAlpha = colour === rgb ? alpha : Math.max(alpha, 0.9);
   front.fillText(words, across, up);
   front.globalAlpha = 1;
   if (up > view.sea) return;
@@ -478,10 +496,11 @@ function gate(quiet) {
   let above = y(tipping.needs);
   for (const one of cast.nights) if (one.points.length) above = Math.min(above, y(leftAt(one, tipping.at - cast.length / 40)), y(leftAt(one, tipping.at)));
   above -= 26;
+  const colour = ink('243 238 226', across, y(tipping.needs));
   front.globalAlpha = quiet < 1 ? 0.4 : 1;
-  front.fillStyle = 'rgb(243 238 226 / .3)';
+  front.fillStyle = `rgb(${colour} / .3)`;
   front.fillRect(Math.round(across), above, 1, view.sea - above);
-  front.fillStyle = 'rgb(243 238 226)';
+  front.fillStyle = `rgb(${colour})`;
   front.fillRect(Math.round(across) - 0.5, y(tipping.needs), 2, view.sea - y(tipping.needs));
   front.fillRect(Math.round(across) - 7, y(tipping.needs) - 0.5, 15, 2);
   front.globalAlpha = 1;
@@ -490,7 +509,7 @@ function gate(quiet) {
   front.font = '400 12px B612, "Segoe UI", sans-serif';
   const from = Math.max(8, Math.min(across, view.wide - front.measureText(less).width - 12));
   const alpha = quiet < 1 ? 0.5 : 1;
-  label(`${count.format(tipping.needs)} ${view.unit} at ${clock(tipping.at)}`, from, above - 24, { alpha, bold: true, size: 13, colour: 'rgb(243 238 226)' });
+  label(`${count.format(tipping.needs)} ${view.unit} at ${clock(tipping.at)}`, from, above - 24, { alpha, bold: true, size: 13, rgb: '243 238 226' });
   label(less, from, above - 8, { alpha });
 }
 
@@ -511,7 +530,7 @@ function ends(quiet) {
     for (const group of groups) {
       const across = clamp((x(group.from) + x(group.to)) / 2, 76, view.wide - 76);
       const when = clock(group.from) === clock(group.to) ? clock(group.from) : `${clock(group.from)} to ${clock(group.to)}`;
-      label(room ? `${group.many} ${group.many === 1 ? 'goes' : 'go'} down` : String(group.many), across, view.sea + 43, { align: 'center', bold: true, size: 13, colour: 'rgb(255 160 120)', alpha });
+      label(room ? `${group.many} ${group.many === 1 ? 'goes' : 'go'} down` : String(group.many), across, view.sea + 43, { align: 'center', bold: true, size: 13, rgb: '255 160 120', alpha });
       if (room) label(when, across, view.sea + 59, { align: 'center', size: 11.5, alpha: 0.85 * alpha });
       taken = Math.max(taken, across + 60);
     }
@@ -520,7 +539,7 @@ function ends(quiet) {
   // Where many go down just before the morning, theirs is what has to be read.
   if (up.length && taken < view.wide - 200) {
     const [one, more] = morning() ? ['reaches the morning', 'reach the morning'] : ['stays up', 'stay up'];
-    label(`${up.length} ${up.length === 1 ? one : more}`, view.wide - 16, view.sea + 43, { align: 'right', bold: true, size: 13, colour: 'rgb(243 238 226)', alpha });
+    label(`${up.length} ${up.length === 1 ? one : more}`, view.wide - 16, view.sea + 43, { align: 'right', bold: true, size: 13, rgb: '243 238 226', alpha });
     label(clock(cast.length), view.wide - 16, view.sea + 59, { align: 'right', size: 11.5, alpha: 0.85 * alpha });
   }
 }
@@ -529,11 +548,12 @@ function ends(quiet) {
 function hand(after) {
   const across = x(after);
   const colour = front.createLinearGradient(0, view.top - 40, 0, view.sea);
-  colour.addColorStop(0, 'rgb(243 238 226 / 0)');
-  colour.addColorStop(1, 'rgb(243 238 226 / .55)');
+  const rgb = ink('243 238 226', across, view.sea * 0.85);
+  colour.addColorStop(0, `rgb(${rgb} / 0)`);
+  colour.addColorStop(1, `rgb(${rgb} / .55)`);
   front.fillStyle = colour;
   front.fillRect(Math.round(across), view.top - 40, 1, view.sea - view.top + 40);
-  label(clock(after), clamp(across, 26, view.wide - 26), view.sea + 20, { size: 13, bold: true, align: 'center', colour: 'rgb(243 238 226)' });
+  label(clock(after), clamp(across, 26, view.wide - 26), view.sea + 20, { size: 13, bold: true, align: 'center', rgb: '243 238 226' });
 }
 
 // ---------------------------------------------------------------- time goes on

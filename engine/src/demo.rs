@@ -3,9 +3,11 @@
 //!
 //! The visitors are real: a third of those who came to NASA's web server in
 //! July 1995, moved to today (`demo/visitors/make.js`). The past is real too.
-//! The server is set back a day or two and lives it, in the same time lapse a
-//! forecast is made with, until its clock is right again.
+//! The server is set back to when it was last started and lives all that has
+//! been since, in the same time lapse a forecast is made with, until its clock
+//! is right again.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,7 +20,7 @@ use crate::cluster::Cluster;
 use crate::crowd::{self, Plan, Visit};
 use crate::history::{History, Past};
 use crate::night::{self, Asked, Door, End, News, Over};
-use crate::{forecast, now};
+use crate::{forecast, now, tonight};
 
 const VISITORS: &[u8] = include_bytes!("../../demo/visitors/visitors.gz");
 const SHOP: &str = include_str!("../../demo/shop/shop.js");
@@ -34,8 +36,15 @@ const TODAY: i64 = 14;
 const OPENS: &str = "NODE_OPTIONS= node -e '\
     const t = setInterval(() => fetch(\"http://127.0.0.1:8080/up\").then(() => clearInterval(t), () => {}), 50)'";
 
-/// How long before its next backup, at three, the shop was last started.
-const UP: i64 = 38 * 3600;
+/// How many pages the shop has kept at three when its backup is a close call.
+const CLOSE: usize = 26_200;
+
+/// How long it is until the shop's next backup that anybody has the time to
+/// forecast: one that is minutes away comes while the demo is still being made.
+fn backup(made: i64, zone: i64) -> i64 {
+    const SOON: i64 = 6 * 60;
+    (3 * 3600 - made - zone - SOON).rem_euclid(DAY) + SOON
+}
 
 /// Everybody who comes to town, over and over.
 pub struct Town {
@@ -101,6 +110,32 @@ impl Town {
         let from = self.first.max(until - 16 * DAY);
         let visits = self.between(from, until).into_iter().map(|(at, who, page)| Past { at, who, page, status: 200 });
         History { visits: visits.collect(), pages: self.pages.to_vec(), ..History::default() }
+    }
+
+    /// How long ago the shop was last started, for its backup in `backup`
+    /// seconds to be a close call: by then it will have kept `CLOSE` pages, if
+    /// tonight goes as it is most likely to. In the morning a whole day of
+    /// visitors is still to come, and it was started later than in the evening.
+    fn close(&self, made: i64, backup: i64) -> i64 {
+        let mut come = self.come(made, backup, 1);
+        come.sort_unstable();
+        let before = CLOSE.saturating_sub(come[come.len() / 2]);
+        // Back from now, until as many pages were asked for as are missing.
+        let mut kept = HashSet::new();
+        let visits = self.between(made - 7 * DAY, made);
+        let first = visits.iter().rev().find(|(_, who, page)| {
+            kept.insert((who, page));
+            kept.len() >= before
+        });
+        first.map_or(DAY, |(at, ..)| made - at).max(3600)
+    }
+
+    /// How many pages the shop keeps from now until its backup, in each of 49 plausible nights.
+    fn come(&self, made: i64, backup: i64, seed: u64) -> Vec<usize> {
+        let length = Duration::from_secs(backup as u64);
+        let (_, futures) = tonight::futures(&self.known(made), made, length, 49, "", "", seed);
+        let kept = |plan: &Plan| plan.visits.iter().map(|visit| (visit.who, visit.page)).collect::<HashSet<_>>().len();
+        futures.iter().map(|one| kept(&one.plan)).collect()
     }
 
     fn plan(&self, from: i64, until: i64) -> Plan {
@@ -187,8 +222,7 @@ pub async fn open(
     let zone = forecast::zone(zone.words.trim()).context("it does not know what time it is")?;
     let made = now() / 1_000_000_000;
     let town = Town::new(made, zone)?;
-    let backup = (3 * 3600 - made - zone).rem_euclid(DAY);
-    let aged = wanted.aged.map_or(UP - backup, |aged| aged.as_secs() as i64);
+    let aged = wanted.aged.map_or_else(|| town.close(made, backup(made, zone)), |aged| aged.as_secs() as i64);
     say("writing down who came these two weeks");
     let log = town.log(town.first, made - aged, zone);
     cluster.write(&machine, "/data/access.log", log).await?;
@@ -316,6 +350,24 @@ pub async fn visit(cluster: &Cluster, name: &str, say: impl Fn(&str)) -> anyhow:
 mod tests {
     use super::*;
     use crate::history;
+
+    #[test]
+    fn a_shop_opened_at_any_hour_has_a_close_call_ahead() {
+        let midnight: i64 = 1_798_761_600;
+        for minute in [29, 2 * 60 + 57, 4 * 60 + 29, 22 * 60 + 29] {
+            let made = midnight + minute * 60;
+            let backup = backup(made, 0);
+            let town = Town::new(made, 0).unwrap();
+            let aged = town.close(made, backup);
+            let had: HashSet<_> =
+                town.between(made - aged, made).into_iter().map(|(_, who, page)| (who, page)).collect();
+            let over = town.come(made, backup, 2).into_iter().filter(|come| had.len() + come > CLOSE).count();
+            assert!(
+                (13..=36).contains(&over),
+                "opened at minute {minute}, up for {aged} s: too many in {over} of 49 nights"
+            );
+        }
+    }
 
     #[test]
     fn the_town_comes_every_day_for_ever() {

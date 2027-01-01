@@ -693,9 +693,11 @@ async fn made(
         }
     }
     let mut stand = std::mem::take(&mut *work.stand.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut stopped = false;
     loop {
         let Some(found) = finding.next().await else {
             if stand.is_empty() || stop.load(Ordering::Relaxed) {
+                stopped |= !stand.is_empty();
                 break;
             }
             // The last of it: it takes long, and what helps is what somebody waits for.
@@ -721,6 +723,7 @@ async fn made(
             Found::Remedy(Err(_)) | Found::Rehearsal(Err(_)) | Found::Words(Err(_)) | Found::Then(Err(_))
                 if stop.load(Ordering::Relaxed) =>
             {
+                stopped = true;
                 continue;
             }
             Found::Remedy(Err(why)) => miss(&mut forecast, "A remedy could not be tried", &why),
@@ -732,6 +735,10 @@ async fn made(
         }
         cost(&mut forecast);
         tell(Event::Known { forecast: Box::new(forecast.clone()) });
+    }
+    if stopped {
+        // Whoever reads it later was not there.
+        forecast.missed.push("It was stopped before all of this was found out.".into());
     }
     cost(&mut forecast);
     Ok(forecast)
