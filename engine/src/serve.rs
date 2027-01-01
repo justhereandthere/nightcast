@@ -194,9 +194,9 @@ async fn live(State(desk): Shared, headers: HeaderMap) -> Response {
                 for line in following.more().unwrap_or_default() {
                     words.push_str(&format!("data: {line}\n\n"));
                 }
-                if words.is_empty() && last.elapsed() > Duration::from_secs(15) {
-                    // A remark, so that nothing in between takes the connection for dead.
-                    words.push_str(":\n\n");
+                if words.is_empty() && last.elapsed() > Duration::from_secs(10) {
+                    // So that the page can tell silence from a connection that died without a word.
+                    words.push_str("data: {\"type\":\"still\"}\n\n");
                 }
                 if words.is_empty() {
                     tokio::time::sleep(Duration::from_millis(80)).await;

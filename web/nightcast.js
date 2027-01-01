@@ -1241,19 +1241,28 @@ function so() {
   } else $('sure').textContent = cast.doing ? `${cast.doing[0].toUpperCase()}${cast.doing.slice(1)}.` : '';
 }
 
+// How long nothing may be heard of the server, which says something every ten
+// seconds, and how long nobody may look before it is not asked any more.
+const SILENT = 25_000;
+const AWAY = 600_000;
 let news = null;
+let heard = 0;
+let left = 0;
 
 function follow() {
   if (news) return;
   news = new EventSource('/api/live');
+  heard = Date.now();
   // Whoever was cut off may have missed how it ended, and nobody tells that again.
   news.onopen = async () => {
+    heard = Date.now();
     const id = page.following;
-    if (!id || (await desk()) || page.busy || page.following !== id) return;
+    if ((await desk()) || !id || page.busy || page.following !== id) return;
     if (page.forecasts.some((one) => one.id === id)) await hears.done({ forecast: { id } });
     else await hears.failed({ why: 'it ended while this page was cut off from it' });
   };
   news.onmessage = ({ data }) => {
+    heard = Date.now();
     const event = JSON.parse(data);
     // Of a forecast whose beginning was not heard there is nothing to show, but
     // why the one that was asked for here has none.
@@ -1262,6 +1271,20 @@ function follow() {
     hears[event.type]?.(event);
     if (event.type === 'left' && page.mode === 'live') so();
   };
+}
+
+/** Sees to it that the page is told what goes on, for as long as somebody looks at it. */
+function listens() {
+  const now = Date.now();
+  left = document.hidden ? left || now : 0;
+  // Nobody looks and nothing goes on: then the server may go to sleep.
+  const idle = left && now - left > AWAY && !page.busy;
+  // A connection can die without a word: when a computer slept, or changed its network.
+  if (idle || now - heard > SILENT) {
+    news?.close();
+    news = null;
+  }
+  if (!idle) follow();
 }
 
 // ---------------------------------------------------------------- beginning
@@ -1289,6 +1312,8 @@ async function start() {
   // the page turns to what is new when it is asked to.
   if (said && !key && !(await open(said))) return;
   follow();
+  setInterval(listens, 5000);
+  document.addEventListener('visibilitychange', listens);
   // Whoever was quicker than the page has what they asked for.
   if (page.busy || page.mode !== 'empty') return;
   if (!page.forecasts.length || (await open(page.forecasts[0].id))) choose();

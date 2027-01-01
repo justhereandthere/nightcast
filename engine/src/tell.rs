@@ -414,7 +414,8 @@ impl Terminal {
 
 /// The first night that somebody can walk into, a minute before it goes down.
 fn to_be_walked_into(forecast: &Forecast) -> Option<&Told> {
-    forecast.nights.iter().find(|night| night.end == Ending::Down && forecast.kept.is_some())
+    // There is no minute before, in a server that is down already.
+    forecast.nights.iter().find(|night| night.end == Ending::Down && forecast.kept.is_some() && !already(forecast))
 }
 
 /// Words in lines of at most so many letters.
@@ -545,6 +546,7 @@ fn sure(forecast: &Forecast) -> String {
             "It stays up in all {} plausible nights. That leaves a chance of at most {high:.0}%, nine times in ten.",
             odds.of
         ),
+        all if already(forecast) => format!("Nobody gets an answer from the first moment on, in any of {all} nights."),
         all if all == odds.of => {
             format!("In all {all} plausible nights. The true chance is at least {low:.0}%, nine times in ten.")
         }
@@ -588,6 +590,9 @@ pub fn headline(forecast: &Forecast) -> String {
     if odds.down == 0 {
         return format!("It gets through {}.", ahead(forecast));
     }
+    if already(forecast) {
+        return "It is down already.".into();
+    }
     let how = match odds.chance() {
         chance if chance >= 0.9 => "It goes down",
         chance if chance >= 0.6 => "It will probably go down",
@@ -599,6 +604,12 @@ pub fn headline(forecast: &Forecast) -> String {
         Some(at) => format!("{how}, {}.", when(&at)),
         None => format!("{how}."),
     }
+}
+
+/// Whether nobody gets an answer from the first moment on, whatever the night is like.
+fn already(forecast: &Forecast) -> bool {
+    // Its watchman comes every half minute.
+    forecast.odds.of > 0 && forecast.odds.down == forecast.odds.of && forecast.when.is_some_and(|when| when.last < 40)
 }
 
 /// "at 03:00", or between which hours.
@@ -939,6 +950,15 @@ mod tests {
         fill(&mut strip, 4, 0.5);
         fill(&mut strip, 4, 0.6);
         assert_eq!(strip.cells[..6], [Some(0.9), Some(0.9), Some(0.9), Some(0.9), Some(0.5), None]);
+    }
+
+    #[test]
+    fn a_server_that_is_down_is_told_so() {
+        let odds = Odds::of(8, 8);
+        let down = |last| Forecast { odds, when: Some(When { middle: 1, first: 0, last }), ..Forecast::default() };
+        assert_eq!(headline(&down(30)), "It is down already.");
+        assert!(sure(&down(30)).starts_with("Nobody gets an answer from the first moment on, in any of 8 nights."));
+        assert!(headline(&down(600)).starts_with("It goes down"));
     }
 
     #[test]

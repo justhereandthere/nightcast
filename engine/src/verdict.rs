@@ -153,9 +153,9 @@ pub fn growth(night: &Night, from: Duration, until: Duration) -> Option<Growth> 
     if all * 20 < whole {
         return None;
     }
-    // The shortest stretch in which it grew by half of that, and from where it began to climb like it:
-    // what it took bit by bit all evening is not what it went down of.
-    let mut from = (0..top).rev().find(|from| (held[top].1.saturating_sub(held[*from].1)) * 2 >= all)?;
+    // The shortest stretch in which it grew by a quarter of that, and from where it began to climb like it:
+    // what it took bit by bit all day is not what it went down of.
+    let mut from = (0..top).rev().find(|from| (held[top].1.saturating_sub(held[*from].1)) * 4 >= all)?;
     let pace = |a: usize, b: usize| (held[b].1 as f64 - held[a].1 as f64) / (held[b].0 - held[a].0).max(0.001);
     let steep = pace(from, top);
     while from > 0 && pace(from - 1, from) * 5.0 > steep {
@@ -521,6 +521,17 @@ mod tests {
         let at = Duration::from_secs(23_290);
         let growth = growth(&night, at, at + MINUTE).unwrap();
         assert_eq!((growth.from, growth.to, growth.at, growth.over), (275, 423, 23_280.0, 10.0));
+    }
+
+    #[test]
+    fn what_grew_at_once_is_not_taken_for_what_leaked_all_day() {
+        // From 120 to 273 MB in twenty hours, and to 423 in seven seconds.
+        let mut known: Vec<(f64, u64)> =
+            (0..=1200).map(|minute| (f64::from(minute) * 60.0, 120 + (minute as u64 * 153) / 1200)).collect();
+        known.extend([(72_004.0, 330), (72_007.0, 423)]);
+        let at = Duration::from_secs(72_010);
+        let growth = growth(&held(&known, &[]), at, at + MINUTE).unwrap();
+        assert_eq!((growth.from, growth.to, growth.at, growth.over), (273, 423, 72_000.0, 7.0));
     }
 
     #[test]

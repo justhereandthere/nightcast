@@ -240,7 +240,7 @@ Every evening at six, and only when there is something to worry about:
 
 | | |
 | --- | --- |
-| [`engine/`](engine/src) | The program: forecasts, visitors, verdicts, the page's server. Rust. Its 58 tests need no virtax: `cargo test` |
+| [`engine/`](engine/src) | The program: forecasts, visitors, verdicts, the page's server. Rust. Its 60 tests need no virtax: `cargo test` |
 | [`engine/probe/`](engine/probe/probe.c) | What runs in a copy and says how it is. C, without a library |
 | [`patch/`](patch) | Time lapse for virtax's machine monitor. Rust |
 | [`web/`](web) | The page. No framework and nothing loaded from elsewhere |
