@@ -432,7 +432,10 @@ impl Watch {
             match self.since {
                 Some((since, _)) if reply.began < since => {}
                 Some((since, heard)) => {
-                    self.stumbles.push((since, reply.began, fall(heard)));
+                    // An error is an answer too: one page that fails is not the server, unless its watchman has none either.
+                    if self.missed > 0 || !matches!(heard, Heard::Status(_)) {
+                        self.stumbles.push((since, reply.began, fall(heard)));
+                    }
                     self.since = None;
                     self.missed = 0;
                 }
@@ -544,8 +547,10 @@ pub fn stroll(
 }
 
 /// Has every thread of a process stand back for the host's own work: a copy
-/// takes only what the real machines leave.
+/// takes only what the real machines leave. And should the host run out of
+/// memory all the same, its kernel is to end a copy, and never one of those.
 pub fn stand_back(process: i32) {
+    let _ = std::fs::write(format!("/proc/{process}/oom_score_adj"), "1000");
     let Ok(threads) = std::fs::read_dir(format!("/proc/{process}/task")) else { return };
     for thread in threads.flatten() {
         if let Some(id) = thread.file_name().to_str().and_then(|name| name.parse::<libc::id_t>().ok()) {
@@ -576,6 +581,19 @@ mod tests {
         assert_eq!(watch.down(), Some((20, Fall::Refused)));
         watch.hears(&reply(90, Heard::Status(200), None));
         assert_eq!((watch.down(), watch.stumbles.len()), (Some((20, Fall::Refused)), 0));
+    }
+
+    #[test]
+    fn a_page_that_fails_is_not_the_server() {
+        let mut watch = Watch::default();
+        watch.hears(&reply(20, Heard::Status(500), Some(1)));
+        watch.hears(&reply(25, Heard::Status(200), Some(2)));
+        assert_eq!(watch.stumbles.len(), 0);
+        // Its watchman had an error too, so it was all of it.
+        watch.hears(&reply(28, Heard::Status(500), Some(3)));
+        watch.hears(&reply(30, Heard::Status(500), None));
+        watch.hears(&reply(60, Heard::Status(200), None));
+        assert_eq!(watch.stumbles[..], [(28, 60, Fall::Errors(500))]);
     }
 
     #[test]

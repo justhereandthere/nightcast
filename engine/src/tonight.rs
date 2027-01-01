@@ -38,6 +38,8 @@ const STRANGE: f64 = 0.6;
 const LATELY: i64 = 3 * 3600;
 /// How many days back are asked.
 const DAYS: i64 = 14;
+/// For how long nobody may come to a server that many come to.
+const SILENCE: i64 = 1800;
 /// How far a visitor who is a second one of somebody comes before or after.
 const APART: f64 = 900.0;
 
@@ -87,8 +89,9 @@ fn days(history: &History, now: i64, length: i64) -> Vec<(i64, usize)> {
     let mut counts: Vec<usize> = told.iter().map(|(_, count, _)| *count).collect();
     counts.sort_unstable();
     let usual = counts.get(counts.len() / 2).copied().unwrap_or_default() as i64;
-    // A silence in which a hundred would usually have come is a log that was not kept.
-    told.into_iter().filter(|(_, _, gap)| gap * usual / length.max(1) < 100).map(|(ago, came, _)| (ago, came)).collect()
+    // Half an hour of silence in which a hundred would usually have come is a log that was not kept.
+    let kept = |gap: i64| gap <= SILENCE || gap * usual / length.max(1) < 100;
+    told.into_iter().filter(|(_, _, gap)| kept(*gap)).map(|(ago, came, _)| (ago, came)).collect()
 }
 
 /// How much each of these nights counts.
@@ -156,15 +159,25 @@ pub fn futures(
     (Basis::Nights(days.len()), futures)
 }
 
+/// Whoever has more than one in so many of a night's visits, and more than a few, is not one person.
+const SHARE: usize = 10;
+const FEW: usize = 30;
+
 /// A past night with `scale` visitors for each that came: each comes with all
-/// of their visits, or not at all.
+/// of their visits, or not at all. Behind a proxy everybody has the same
+/// address. Those come one visit at a time, or whole nights would be empty.
 fn scaled(night: &[Past], then: i64, length: i64, scale: f64, chance: &mut Chance) -> Vec<Visit> {
     let last = length * 1000 - 1;
     // For each visitor: as whom they come, and how much later.
     let mut comes: HashMap<u32, Vec<(u32, i64)>> = HashMap::new();
     let mut second = u32::MAX;
     let mut visits = Vec::with_capacity((night.len() as f64 * scale) as usize + 16);
+    let mut many: HashMap<u32, usize> = HashMap::new();
+    night.iter().for_each(|past| *many.entry(past.who).or_default() += 1);
     for past in night {
+        if many[&past.who] > FEW.max(night.len() / SHARE) {
+            comes.remove(&past.who);
+        }
         let as_whom = comes.entry(past.who).or_insert_with(|| {
             let times = scale.floor() as usize + usize::from(chance.part() < scale.fract());
             (0..times)
@@ -180,7 +193,8 @@ fn scaled(night: &[Past], then: i64, length: i64, scale: f64, chance: &mut Chanc
         // A log tells the second: within it anybody may be first.
         let within = (chance.part() * 1000.0) as i64;
         for (who, later) in as_whom {
-            let at = ((past.at - then) * 1000 + within + *later).clamp(0, last);
+            // Who would come before the night or after it comes at its other end: nobody waits at its edge.
+            let at = ((past.at - then) * 1000 + within + *later).rem_euclid(last + 1);
             visits.push(Visit { at: at as u32, who: *who, page: past.page });
         }
     }
@@ -276,6 +290,28 @@ mod tests {
             assert!(future.plan.visits.is_sorted_by_key(|visit| visit.at));
             assert!(future.plan.visits.iter().all(|visit| u64::from(visit.at) < NIGHT.as_millis() as u64));
         }
+    }
+
+    #[test]
+    fn behind_a_proxy_no_night_is_empty() {
+        let mut history = past(10, 60, 1);
+        history.visits.iter_mut().for_each(|visit| visit.who = 0);
+        let (_, futures) = futures(&history, NOW, NIGHT, 27, "/", "shop", 1);
+        for future in &futures {
+            let came = future.plan.visits.len() as f64 / 720.0;
+            assert!((came / future.scale - 1.0).abs() < 0.15, "{came} for {}", future.scale);
+        }
+    }
+
+    #[test]
+    fn a_quiet_hour_is_no_hole_in_the_log() {
+        let told = |quiet: i64| {
+            let mut history = past(10, 900, 1);
+            history.visits.retain(|visit| !(0..quiet).contains(&((visit.at - NOW).rem_euclid(DAY) - 4 * 3600)));
+            futures(&history, NOW, NIGHT, 5, "/", "shop", 1).0
+        };
+        assert_eq!(told(25 * 60), Basis::Nights(9));
+        assert!(matches!(told(3 * 3600), Basis::Pace(_)));
     }
 
     #[test]

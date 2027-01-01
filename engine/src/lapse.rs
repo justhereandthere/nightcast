@@ -118,6 +118,19 @@ pub fn known() -> std::io::Result<(usize, usize)> {
     Ok((all.len(), knowing.len()))
 }
 
+/// Whether the monitor that is installed by now can lapse time: copies begin
+/// with that one, whichever those have that run. `None` if it is not found.
+pub fn installed() -> Option<bool> {
+    const KNOWS: &[u8] = b"virtax-lapse";
+    let runs = |entry: std::io::Result<std::fs::DirEntry>| {
+        let program = std::fs::read_link(entry.ok()?.path().join("exe")).ok()?;
+        let program = program.to_str()?.trim_end_matches(" (deleted)").to_owned();
+        program.ends_with("/virtax-vmm").then_some(program)
+    };
+    let program = std::fs::read(std::fs::read_dir("/proc").ok()?.find_map(runs)?).ok()?;
+    Some(program.windows(KNOWS.len()).any(|part| part == KNOWS))
+}
+
 /// The monitor of a machine: its socket and its process.
 pub struct Monitor {
     stream: UnixStream,

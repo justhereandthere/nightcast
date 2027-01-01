@@ -326,16 +326,26 @@ async fn forecasts(store: &Store, asked: Forecast) -> anyhow::Result<()> {
         rehearse: !asked.no_check,
         keep: !asked.no_keep,
     };
-    let cluster = Cluster::connect().await?;
+    let (name, post) = (options.machine.clone(), asked.post);
     let tell: forecast::Tell = if asked.json {
         Arc::new(|event| say!("{}", serde_json::to_string(&event).unwrap_or_default()))
     } else {
         let terminal = Terminal::new();
         Arc::new(move |event| terminal.tell(&event))
     };
-    let made = forecast::make(cluster, store, options, tell, stopped()).await?;
+    let stop = stopped();
+    let made = async { forecast::make(Cluster::connect().await?, store, options, tell, stop.clone()).await }.await;
+    let made = match (made, &post) {
+        (Ok(made), _) => made,
+        (Err(why), Some(url)) if !stop.load(std::sync::atomic::Ordering::Relaxed) => {
+            // Whoever hears nothing takes the night to be a quiet one.
+            post::post(url, &post::none(&name, &why)).await?;
+            return Err(why);
+        }
+        (Err(why), _) => return Err(why),
+    };
     let high = asked.above.is_none_or(|above| made.odds.chance() * 100.0 >= f64::from(above));
-    if let Some(url) = asked.post.filter(|_| high) {
+    if let Some(url) = post.filter(|_| high) {
         post::post(&url, &post::message(&made)).await?;
     }
     if high && asked.above.is_some() {
@@ -491,6 +501,8 @@ async fn applies(store: &Store, forecast: &forecast::Forecast, remedy: usize, ye
             return Ok(());
         }
     }
+    // From here on Ctrl-C does not end it at once: a server that is being restarted is started again first.
+    let _stop = stopped();
     cluster.apply(&machine.id, &remedy.change).await?;
     store.done(&forecast.id, remedy.number)?;
     say!("  Done. It is another server now: a new forecast says how its night will go.");

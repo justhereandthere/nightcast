@@ -6,7 +6,7 @@
 
 Your server is fine now. Will it still be at three in the morning?
 
-Nightcast captures a running [virtax](https://virtax.dev) machine once, memory and
+Nightcast captures a running [virtax](https://virtax.dev) machine, memory and
 all. Then 24 copies of it live 24 different tonights. Each copy gets through a whole
 night in about a minute and a half: the same program, with whatever it has been
 leaking all week, and visitors who come as they came on your real nights. At the end
@@ -21,7 +21,8 @@ you know
   meanwhile, and the two are compared.
 
 Nothing is installed in your server and nothing in it is changed. It is captured,
-which takes about a second, and left alone.
+which takes about a second, and once more later on, to hold the forecast against it
+(`--no-check` leaves that out). Otherwise it is left alone.
 
 The page above is one way to read it. In a terminal, under the same skies in small, it
 says:
@@ -193,7 +194,8 @@ wrong at all.
 sudo -E nightcast forecast my-server
 ```
 
-It finds the port and the access log by itself. If it does not, or if you want more:
+It finds the port and the access log by itself, with the parts of it that were put away
+each night. If it does not, or if you want more:
 
 | | |
 | --- | --- |
@@ -207,7 +209,7 @@ It finds the port and the access log by itself. If it does not, or if you want m
 Every evening at six, and only when there is something to worry about:
 
 ```cron
-0 18 * * *  root  . /etc/nightcast.env; nightcast forecast my-server --above 20 --tell "$HOOK"
+0 18 * * *  root  set -a; . /etc/nightcast.env; nightcast forecast my-server --above 20 --tell "$HOOK"
 ```
 
 ### Afterwards
@@ -238,7 +240,7 @@ Every evening at six, and only when there is something to worry about:
 
 | | |
 | --- | --- |
-| [`engine/`](engine/src) | The program: forecasts, visitors, verdicts, the page's server. Rust. Its 51 tests need no virtax: `cargo test` |
+| [`engine/`](engine/src) | The program: forecasts, visitors, verdicts, the page's server. Rust. Its 58 tests need no virtax: `cargo test` |
 | [`engine/probe/`](engine/probe/probe.c) | What runs in a copy and says how it is. C, without a library |
 | [`patch/`](patch) | Time lapse for virtax's machine monitor. Rust |
 | [`web/`](web) | The page. No framework and nothing loaded from elsewhere |

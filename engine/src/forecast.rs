@@ -103,7 +103,6 @@ pub struct About {
     pub cpus: u32,
     pub memory: u64,
     pub most_memory: u64,
-    pub runs: String,
 }
 
 /// One night of a forecast, as it is kept.
@@ -359,6 +358,8 @@ const LOGS: [&str; 8] = [
 ];
 /// The most of a log that is read: its end.
 const LOG: u64 = 2 << 30;
+/// The same of a part that was put away.
+const PART: u64 = 1 << 30;
 /// The longest a night may take of our time.
 const LONGEST: Duration = Duration::from_secs(900);
 /// What is said up to so long after the first who got no answer still belongs to why.
@@ -410,16 +411,12 @@ impl Work {
 
 pub fn about(machine: &Machine) -> About {
     let memory = machine.shape.memory.get() >> 20;
-    let run = machine.inside.as_ref().map(|inside| &inside.run);
-    let runs =
-        run.map(|run| run.command.iter().chain(&run.args).cloned().collect::<Vec<_>>().join(" ")).unwrap_or_default();
     About {
         id: machine.id.to_string(),
         name: if machine.name.is_empty() { machine.id.to_string() } else { machine.name.clone() },
         cpus: machine.shape.cpus,
         memory,
         most_memory: machine.shape.most.and_then(|most| most.memory).map_or(memory, |most| most.get() >> 20),
-        runs,
     }
 }
 
@@ -794,7 +791,7 @@ async fn overheard(work: &Arc<Work>, futures: &[Future], known: &Forecast) -> an
     let at = Duration::from_secs_f64(night.at.unwrap_or_default());
     let plan = futures.get(night.n).context("there is no such night")?.plan.clone();
     let _lane = work.lanes.clone().acquire_owned().await;
-    room(work.size, &work.stop).await;
+    room(work.size, &work.stop).await?;
     let set_back = Some(work.hour - 1_000_000_000);
     let copy = work.cluster.copy(&work.point, &work.network, &work.id, "witness", set_back, None).await?;
     let words = async {
@@ -860,24 +857,72 @@ async fn find_log(cluster: &Cluster, machine: &virtax::MachineId, said: &[String
         .unwrap_or_default()
 }
 
-/// Reads the machine's logs; `-` is what its command writes.
+/// The parts of a log that were put away, as `logrotate` and its like do every
+/// night: those of the last two weeks and a little, the newest first.
+async fn put_away(cluster: &Cluster, machine: &virtax::MachineId, log: &str) -> Vec<String> {
+    let Some((place, name)) = log.rsplit_once('/') else { return Vec::new() };
+    // Not for a name that means something to a shell.
+    if !log.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte)) {
+        return Vec::new();
+    }
+    let looks = format!("find {place}/ -maxdepth 1 -type f -name '{name}[.-]*' -mtime -16 2>/dev/null; true");
+    let found = cluster.command(machine, &looks).await.map(|said| said.words).unwrap_or_default();
+    let mut parts: Vec<String> = found.lines().filter(|part| is_part(part, log)).map(str::to_owned).collect();
+    parts.sort();
+    parts
+}
+
+/// Whether a file is a part of this log that was put away: `.1`, `.2.gz`,
+/// `-20261231.gz` or `.2026-12-31`, and not a copy or another log.
+fn is_part(file: &str, log: &str) -> bool {
+    let Some(rest) = file.strip_prefix(log).and_then(|rest| rest.strip_prefix(['.', '-'])) else { return false };
+    let rest = rest.strip_suffix(".gz").unwrap_or(rest);
+    rest.starts_with(|first: char| first.is_ascii_digit())
+        && rest.bytes().all(|byte| byte.is_ascii_digit() || b".-_".contains(&byte))
+}
+
+/// Reads the machine's logs, with what was put away of them; `-` is what its command writes.
 pub async fn past(cluster: &Cluster, machine: &virtax::MachineId, logs: &[String]) -> anyhow::Result<History> {
-    let mut reader: Option<history::Reader> = None;
+    let mut reader = history::Reader::default();
     for log in logs {
-        let mut take = |bytes: &[u8], whole: bool| {
-            reader
-                .get_or_insert_with(
-                    || if whole { history::Reader::default() } else { history::Reader::from_the_middle() },
-                )
-                .read(bytes);
-        };
         if log == "-" {
-            cluster.written(machine, &mut take).await?;
-        } else {
-            cluster.read(machine, log, LOG, &mut take).await?;
+            reader.begin(true);
+            cluster.written(machine, |bytes, _| reader.read(bytes)).await?;
+            continue;
+        }
+        let mut begun = false;
+        cluster
+            .read(machine, log, LOG, |bytes, whole| {
+                if !std::mem::replace(&mut begun, true) {
+                    reader.begin(whole);
+                }
+                reader.read(bytes);
+            })
+            .await?;
+        for part in put_away(cluster, machine, log).await {
+            let (mut all, mut whole) = (Vec::new(), true);
+            let take = |bytes: &[u8], from_its_beginning| {
+                whole = from_its_beginning;
+                all.extend_from_slice(bytes);
+            };
+            // One that is being put away this very moment is not missed.
+            if cluster.read(machine, &part, PART, take).await.is_err() {
+                continue;
+            }
+            reader.begin(whole);
+            if !part.ends_with(".gz") {
+                reader.read(&all);
+            } else if whole {
+                let _ = std::io::copy(&mut flate2::read::MultiGzDecoder::new(&all[..]), &mut reader);
+            }
         }
     }
-    let history = tokio::task::spawn_blocking(move || reader.map(history::Reader::done).unwrap_or_default()).await?;
+    let history = tokio::task::spawn_blocking(move || reader.done()).await?;
+    ensure!(
+        !history.strange(),
+        "its log is in a form that Nightcast does not read: it knows the common and the combined log format. \
+         Name another with --log, or say --log /dev/null to have a forecast without visitors"
+    );
     Ok(history)
 }
 
@@ -927,14 +972,15 @@ fn spare(size: u64, lanes: usize) -> usize {
 
 /// Waits until this host has room for one more copy to live in: the machines
 /// that are real come first.
-async fn room(size: u64, stop: &AtomicBool) {
+async fn room(size: u64, stop: &AtomicBool) -> anyhow::Result<()> {
     let spare = size + crate::fit::memory("MemTotal:") / 10;
     for _ in 0..1200 {
         if crate::fit::free() > spare || stop.load(Ordering::Relaxed) {
-            return;
+            return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    bail!("this server had no {spare} MB of memory left for a copy")
 }
 
 /// Has a copy that waits live as it is asked, and take only what the host's own machines leave.
@@ -1198,8 +1244,9 @@ async fn play(work: &Arc<Work>, futures: &[Future], copies: Vec<Option<Waiting>>
         let (work, nights) = (work.clone(), nights.clone());
         playing.spawn(async move {
             let _lane = work.lanes.clone().acquire_owned().await;
-            room(work.size, &work.stop).await;
+            let room = room(work.size, &work.stop).await;
             let night = match copy {
+                _ if room.is_err() => Err(room.unwrap_err()),
                 Some(copy) if !work.stop.load(Ordering::Relaxed) => {
                     (work.tell)(Event::Night {
                         n,
@@ -1318,11 +1365,11 @@ async fn remedy(
         let (work, future, change, n) = (work.clone(), futures[night.n].clone(), change.clone(), night.n);
         trying.spawn(async move {
             let _lane = work.lanes.clone().acquire_owned().await;
-            room(if let Change::Memory { mib } = change { mib } else { work.size }, &work.stop).await;
             // Made only now, it is set back to the hour the others began at.
             // One that was started anew joins its night where it is by now.
             let set = work.hour - 1_000_000_000;
             let night = async {
+                room(if let Change::Memory { mib } = change { mib } else { work.size }, &work.stop).await?;
                 ensure!(!work.stop.load(Ordering::Relaxed), "stopped");
                 let copy = work
                     .cluster
@@ -1355,23 +1402,36 @@ async fn remedy(
         "{}",
         nights.iter().find_map(|night| night.words.clone()).unwrap_or_else(|| "no night of it came to an end".into())
     );
-    let was: BTreeMap<usize, bool> = picked.iter().map(|night| (night.n, bad(night))).collect();
-    let still = |wrong: bool| {
-        let of: Vec<_> = told.iter().filter(|night| was.get(&night.n) == Some(&wrong)).collect();
-        (!of.is_empty()).then(|| of.iter().filter(|night| bad(night)).count() as f64 / of.len() as f64)
-    };
-    // Each kind of night counts for as many as there are of it.
-    let wrong = (known.odds.down + known.stumbled) as f64 / known.odds.of.max(1) as f64;
-    let chance = wrong * still(true).unwrap_or(1.0) + (1.0 - wrong) * still(false).unwrap_or(0.0);
+    let was: BTreeMap<usize, &Told> = picked.iter().map(|night| (night.n, *night)).collect();
+    let pairs: Vec<(Ending, Ending)> =
+        told.iter().filter_map(|night| Some((was.get(&night.n)?.end, night.end))).collect();
     Ok(Remedy {
         number,
         change,
-        before: told.iter().filter(|night| was.get(&night.n) == Some(&true)).count(),
+        before: told.iter().filter(|night| was.get(&night.n).is_some_and(|was| bad(was))).count(),
         after: told.iter().filter(|night| bad(night)).count(),
-        chance,
+        chance: with(&pairs, known.odds.down, known.stumbled, known.odds.of),
         nights,
         done: None,
     })
+}
+
+/// The chance to go down with a remedy, by how the nights it was tried in
+/// ended without it and with it. It is the chance the forecast gives, of going
+/// down and not of stumbling, and each kind of night counts for as many as
+/// there are of it: those that went wrong are tried more often than they come.
+fn with(pairs: &[(Ending, Ending)], down: usize, stumbled: usize, of: usize) -> f64 {
+    let still = |was: Ending| {
+        let (fell, all) = pairs
+            .iter()
+            .filter(|(before, _)| *before == was)
+            .fold((0, 0), |(fell, all), (_, after)| (fell + usize::from(*after == Ending::Down), all + 1));
+        (all > 0).then(|| fell as f64 / all as f64)
+    };
+    let part = |many: usize| many as f64 / of.max(1) as f64;
+    part(down) * still(Ending::Down).unwrap_or(1.0)
+        + part(stumbled) * still(Ending::Stumbled).unwrap_or(0.0)
+        + part(of.saturating_sub(down + stumbled)) * still(Ending::Dawn).unwrap_or(0.0)
 }
 
 /// Has a copy of the first capture live what the real machine has lived
@@ -1383,6 +1443,10 @@ async fn rehearse(
     log: &[String],
     host: &str,
 ) -> anyhow::Result<Rehearsal> {
+    // A copy says how it is once a minute: a check of less than that has nothing to go by.
+    while crate::now() - from < 90_000_000_000 && !work.stop.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     let _lane = work.lanes.clone().acquire_owned().await;
     ensure!(!work.stop.load(Ordering::Relaxed), "stopped");
     let (now, until, _) = work.cluster.capture(machine, &work.id).await?;
@@ -1406,6 +1470,10 @@ async fn rehearse(
     let length = Duration::from_nanos((until - hour).max(0) as u64);
     let night =
         lived(work, copy, Asked { hour, length, over: Over::Never, keep: true, ..work.night(&plan) }, None).await?;
+    // It was stopped, or took too long: that says nothing of whether copies can be trusted.
+    if let End::Unknown(why) = &night.end {
+        bail!("{why}");
+    }
     let as_really = |reply: &&night::Kept| match (reply.visit, reply.heard) {
         (Some(visit), Heard::Status(status)) => expected.get(visit as usize) == Some(&status),
         _ => false,
@@ -1423,7 +1491,9 @@ async fn rehearse(
 }
 
 fn plan_statuses(history: &History, from: i64, until: i64) -> Vec<u16> {
-    history.visits.iter().filter(|visit| (from..until).contains(&visit.at)).map(|visit| visit.status).collect()
+    // Who had the page already was told so, and who asked for a part got one. A visitor of ours asks for all of it.
+    let plain = |status| if matches!(status, 206 | 304) { 200 } else { status };
+    history.visits.iter().filter(|visit| (from..until).contains(&visit.at)).map(|visit| plain(visit.status)).collect()
 }
 
 #[cfg(test)]
@@ -1434,6 +1504,29 @@ mod tests {
     fn a_night_ends_when_it_is_seven_there() {
         let hours = |at: i64| until_morning(1_798_675_200 + at * 3600).as_secs() / 3600;
         assert_eq!([hours(0), hours(3), hours(4), hours(7), hours(19), hours(22)], [7, 4, 27, 24, 12, 9]);
+    }
+
+    #[test]
+    fn a_part_of_a_log_that_was_put_away_is_known_by_its_name() {
+        let log = "/var/log/nginx/access.log";
+        for part in [".1", ".2.gz", "-20261231", "-20261231.gz", ".2026-12-31.gz"] {
+            assert!(is_part(&format!("{log}{part}"), log), "{part}");
+        }
+        for other in ["", ".bak", ".json", ".1.bak", ".gz", "-old"] {
+            assert!(!is_part(&format!("{log}{other}"), log), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_remedy_is_given_the_odds_the_forecast_gives() {
+        use Ending::{Dawn, Down, Stumbled};
+        // It changes nothing: 12 of 24 nights go down without it, and with it.
+        let same = [(Down, Down), (Down, Down), (Stumbled, Stumbled), (Dawn, Dawn)];
+        assert_eq!(with(&same, 12, 6, 24), 0.5);
+        // It saves every second night that went down, and harms every second that was well.
+        let half = [(Down, Dawn), (Down, Down), (Dawn, Down), (Dawn, Dawn)];
+        assert_eq!(with(&half, 12, 6, 24), 0.375);
+        assert_eq!(with(&[], 12, 0, 24), 0.5);
     }
 
     #[test]

@@ -42,10 +42,31 @@ pub struct Reader {
     skips: bool,
 }
 
+impl History {
+    /// Whether this is no log as we read them: many lines, and not one that was understood.
+    pub fn strange(&self) -> bool {
+        self.visits.is_empty() && self.sent == 0 && self.unread > 20
+    }
+}
+
+/// A part that was put away is read as it is unpacked.
+impl std::io::Write for Reader {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.read(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Reader {
-    /// A reader of a log's last part, which may begin in the middle of a line.
-    pub fn from_the_middle() -> Self {
-        Self { skips: true, ..Self::default() }
+    /// Another part of the log follows, which is not `whole` if it may begin in the middle of a line.
+    pub fn begin(&mut self, whole: bool) {
+        let line = std::mem::take(&mut self.begun);
+        self.line(&line);
+        self.skips = !whole;
     }
 
     pub fn read(&mut self, mut bytes: &[u8]) {
@@ -64,10 +85,10 @@ impl Reader {
     }
 
     fn line(&mut self, line: &[u8]) {
-        if std::mem::take(&mut self.skips) {
+        if line.iter().all(u8::is_ascii_whitespace) {
             return;
         }
-        if line.iter().all(u8::is_ascii_whitespace) {
+        if std::mem::take(&mut self.skips) {
             return;
         }
         let Some(visit) = visit(line) else {
@@ -187,9 +208,33 @@ mod tests {
 
     #[test]
     fn the_middle_of_a_log_begins_at_its_first_whole_line() {
-        let mut reader = Reader::from_the_middle();
+        let mut reader = Reader::default();
+        reader.begin(false);
         reader.read(&LOG.as_bytes()[20..]);
         let history = reader.done();
         assert_eq!((history.visits.len(), history.unread), (3, 1));
+    }
+
+    #[test]
+    fn the_parts_of_a_log_are_one_log() {
+        let mut reader = Reader::default();
+        reader.begin(true);
+        // Its last line has no end.
+        reader.read(LOG.trim_end().as_bytes());
+        reader.begin(false);
+        reader.read(&LOG.as_bytes()[20..]);
+        let history = reader.done();
+        assert_eq!((history.visits.len(), history.unread, history.visitors), (7, 2, 3));
+        assert!(!history.strange());
+    }
+
+    #[test]
+    fn a_log_in_another_form_is_told_from_one_that_nobody_is_in() {
+        let mut reader = Reader::default();
+        assert!(!History::default().strange());
+        for _ in 0..30 {
+            reader.read(b"{\"remote\":\"10.0.0.1\",\"uri\":\"/\",\"status\":200}\n");
+        }
+        assert!(reader.done().strange());
     }
 }

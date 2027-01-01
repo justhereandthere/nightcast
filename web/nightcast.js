@@ -800,10 +800,16 @@ function trusts() {
   $('trust-table').replaceChildren(head, body);
 }
 
+const buttons = new Map();
+
 /** A remedy can be done to the real server from here, by whoever has the key, who is asked twice. */
 function doing(remedy) {
   if (!page.knows) return element('span');
+  // The list is made anew while other remedies are tried: the button stays the one it was, with what it is at.
+  const [id, { number }] = [cast.id, remedy];
+  if (buttons.has(`${id} ${number}`)) return buttons.get(`${id} ${number}`);
   const button = element('button', 'Do it', { className: 'quiet do', type: 'button' });
+  buttons.set(`${id} ${number}`, button);
   let sure = 0;
   button.onclick = async () => {
     if (!sure) {
@@ -814,10 +820,11 @@ function doing(remedy) {
     clearTimeout(sure);
     button.disabled = true;
     button.textContent = 'Doing it';
-    const { why } = await ask(`/api/forecasts/${cast.id}/apply`, { remedy: remedy.number });
+    const { why } = await ask(`/api/forecasts/${id}/apply`, { remedy: number });
     if (!why) {
-      remedy.done = Math.floor(Date.now() / 1000);
-      helps();
+      const now = cast.id === id ? cast.full?.remedies.find((one) => one.number === number) : null;
+      if (now) now.done = Math.floor(Date.now() / 1000);
+      if (now) helps();
       return;
     }
     button.textContent = `Not done: ${why}`;
@@ -1197,6 +1204,8 @@ const hears = {
       await open(cast.id, 'stay');
       return;
     }
+    $('chance').hidden = true;
+    delete $('chance').dataset.said;
     $('headline').textContent = 'There is no forecast.';
     $('sure').textContent = words;
     $('stop').hidden = true;
@@ -1237,6 +1246,13 @@ let news = null;
 function follow() {
   if (news) return;
   news = new EventSource('/api/live');
+  // Whoever was cut off may have missed how it ended, and nobody tells that again.
+  news.onopen = async () => {
+    const id = page.following;
+    if (!id || (await desk()) || page.busy || page.following !== id) return;
+    if (page.forecasts.some((one) => one.id === id)) await hears.done({ forecast: { id } });
+    else await hears.failed({ why: 'it ended while this page was cut off from it' });
+  };
   news.onmessage = ({ data }) => {
     const event = JSON.parse(data);
     // Of a forecast whose beginning was not heard there is nothing to show, but

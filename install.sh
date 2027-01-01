@@ -24,9 +24,11 @@ root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
 # Has the worker's spare monitors, which hold no machine, start anew: from then
 # on it hands out the installed one. Machines that run keep the one they have.
 renew() {
-    local pid
+    local pid held
     for pid in $(pgrep -f "^$MONITOR " || true); do
-        root ls -l "/proc/$pid/fd" 2>/dev/null | grep -q kvm-vm || root kill -TERM "$pid" || true
+        # Read as a whole, and left alone when it cannot be read: this must never end one that holds a machine.
+        held=$(root ls -l "/proc/$pid/fd" 2>/dev/null) || continue
+        [[ $held == *kvm-vm* ]] || root kill -TERM "$pid" || true
     done
 }
 

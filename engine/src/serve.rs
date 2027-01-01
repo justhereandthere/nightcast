@@ -47,6 +47,8 @@ struct Desk {
     open: Vec<String>,
     /// The forecast that was begun from here last.
     making: Mutex<Option<JoinHandle<()>>>,
+    /// Held while a remedy is done to a real server.
+    doing: Arc<tokio::sync::Mutex<()>>,
 }
 
 type Shared = State<Arc<Desk>>;
@@ -77,7 +79,8 @@ pub async fn serve(
     say: impl Fn(&str),
 ) -> anyhow::Result<()> {
     let key = store.key()?;
-    let desk = Arc::new(Desk { cluster, store, key: key.clone(), open, making: Mutex::default() });
+    let desk =
+        Arc::new(Desk { cluster, store, key: key.clone(), open, making: Mutex::default(), doing: Arc::default() });
     let router = Router::new()
         .route("/", get(async || page("text/html; charset=utf-8", PAGE)))
         .route("/nightcast.css", get(async || page("text/css; charset=utf-8", STYLE)))
@@ -296,14 +299,27 @@ async fn apply(
     Json(asked): Json<Apply>,
 ) -> Result<Json<Value>, Refused> {
     may(&desk, &headers)?;
+    let twice = |why: &str| Refused(StatusCode::CONFLICT, why.into());
+    let mine = desk.doing.clone().try_lock_owned().map_err(|_| twice("another is being done right now"))?;
     let forecast = desk.store.get(&id).map_err(|error| Refused(StatusCode::NOT_FOUND, format!("{error:#}")))?;
     let remedy = forecast
         .remedies
         .iter()
         .find(|remedy| remedy.number == asked.remedy)
         .ok_or_else(|| Refused(StatusCode::NOT_FOUND, "There is no such remedy.".into()))?;
-    let machine = desk.cluster.machine(&forecast.about.id).await?;
-    desk.cluster.apply(&machine.id, &remedy.change).await?;
-    desk.store.done(&forecast.id, remedy.number)?;
-    Ok(Json(json!({ "done": crate::tell::named(&remedy.change) })))
+    if remedy.done.is_some() {
+        return Err(twice("it was done already"));
+    }
+    let (change, number) = (remedy.change.clone(), remedy.number);
+    let done = json!({ "done": crate::tell::named(&change) });
+    // A page that is closed takes its request with it. A server that was
+    // stopped to be started again is started all the same.
+    let doing = tokio::spawn(async move {
+        let _mine = mine;
+        let machine = desk.cluster.machine(&forecast.about.id).await?;
+        desk.cluster.apply(&machine.id, &change).await?;
+        desk.store.done(&forecast.id, number)
+    });
+    doing.await.map_err(anyhow::Error::from)??;
+    Ok(Json(done))
 }

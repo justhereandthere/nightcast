@@ -32,6 +32,11 @@ pub fn message(forecast: &Forecast) -> String {
     said.join("\n")
 }
 
+/// That there is none, and why.
+pub fn none(machine: &str, why: &anyhow::Error) -> String {
+    format!("{machine}: there is no forecast for tonight. {}.", tell::capital(&format!("{why:#}")))
+}
+
 /// What an address takes: Discord calls the words of a message otherwise than Slack and most others.
 fn body(url: &str, words: &str) -> Value {
     if host(url).is_some_and(|host| host == "discord.com" || host.ends_with(".discord.com") || host == "discordapp.com")

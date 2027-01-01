@@ -7,7 +7,7 @@ monitor, and the cluster never sees it.
 
 | virtax | What it is for here |
 | --- | --- |
-| `capture` | One point of the running server: memory, processors, disks. The server is touched this once |
+| `capture` | A point of the running server: memory, processors, disks. One to forecast from, and one later to check the forecast against. Nothing else touches the server |
 | `disk copy`, `create_from_point` | Every copy, eight at a time: 24 running machines in two seconds |
 | A network, and `Egress::Nothing` | Where copies live: they reach nobody, and not each other |
 | `fs`, `exec` | Puts the [probe](../engine/probe/probe.c) in a copy, reads the access log, runs a remedy |

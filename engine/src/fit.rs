@@ -21,7 +21,7 @@ pub fn here() -> anyhow::Result<String> {
     let (all, knowing) =
         lapse::known().context("this is no virtax worker: Nightcast runs on the server that the machines run on")?;
     ensure!(
-        knowing > 0,
+        knowing > 0 && lapse::installed() != Some(false),
         "the machine monitor that is installed here cannot lapse time: \
          install.sh builds the one that can, see patch/README.md"
     );
